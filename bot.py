@@ -8,6 +8,7 @@ import datetime
 from threading import Thread
 from flask import Flask
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 # ==========================================
@@ -101,6 +102,7 @@ CREATE TABLE IF NOT EXISTS inventory (
     PRIMARY KEY (guild_id, user_id, item_name)
 );
 """)
+
 try:
     c.execute("ALTER TABLE users ADD COLUMN last_rob INTEGER DEFAULT 0")
     conn.commit()
@@ -145,7 +147,7 @@ def update_user_data(guild_id: int, user_id: int, **kwargs):
     conn.commit()
 
 # ==========================================
-# 3. BOT INITIALIZATION & HELPERS
+# 3. BOT INITIALIZATION & UI HELPERS
 # ==========================================
 intents = discord.Intents.all()
 
@@ -168,17 +170,37 @@ OWNER_ROLES = {"kratos the owner", "jane the owner"}
 MAX_BET = 100_000_000_000_000
 
 SHOP_ITEMS = {
-    "VIP Pass": {"price": 5000, "desc": "Shows off VIP status in your inventory."},
-    "Padlock": {"price": 1000, "desc": "Protects your wallet from one robbery attempt."},
-    "Lucky Coin": {"price": 2500, "desc": "Boosts crime & rob luck slightly."},
-    "Bank Expansion": {"price": 3000, "desc": "A prestige item for top earners."},
-    "Mystery Box": {"price": 1500, "desc": "Use !openbox for a suspenseful cash reveal!"}
+    "VIP Pass": {"price": 5000, "icon": "👑", "desc": "Prestige status badge in your inventory."},
+    "Padlock": {"price": 1000, "icon": "🔒", "desc": "Protects your wallet against robbery attempts."},
+    "Lucky Coin": {"price": 2500, "icon": "🍀", "desc": "Boosts crime success odds to 60%."},
+    "Bank Expansion": {"price": 3000, "icon": "🏦", "desc": "High-roller vault badge."},
+    "Mystery Box": {"price": 1500, "icon": "📦", "icon_url": None, "desc": "Open with `/openbox` or `!openbox` for suspense cash."}
 }
 
 def is_bot_owner(member: discord.Member) -> bool:
     if not isinstance(member, discord.Member):
         return False
     return any(role.name.lower().strip() in OWNER_ROLES for role in member.roles)
+
+def is_kratos(member: discord.Member) -> bool:
+    if not isinstance(member, discord.Member):
+        return False
+    return any(role.name.lower().strip() == "kratos the owner" for role in member.roles)
+
+def fmt_money(amount: int, member: discord.Member = None) -> str:
+    if member and is_bot_owner(member):
+        return "∞ (bal:infinite)"
+    return f"${amount:,}"
+
+def ui_embed(title: str, description: str = "", color=discord.Color.blurple(), footer: str = None, author: discord.abc.User = None):
+    em = discord.Embed(title=title, description=description, color=color, timestamp=datetime.datetime.now(datetime.timezone.utc))
+    if author:
+        em.set_author(name=author.display_name, icon_url=author.display_avatar.url)
+    if footer:
+        em.set_footer(text=footer)
+    else:
+        em.set_footer(text="PCB Casino & Server Suite • / or ! commands")
+    return em
 
 def consume_rig(guild_id: int, user_id: int):
     mode = rigged_users.get((guild_id, user_id))
@@ -223,6 +245,18 @@ def format_vars(text: str, member: discord.Member = None, guild: discord.Guild =
         text = text.replace("{user}", member.mention).replace("{username}", member.display_name).replace("{userid}", str(member.id))
     return text
 
+def get_casino_channel(guild: discord.Guild):
+    return next((ch for ch in guild.text_channels if "casino" in ch.name.lower()), None)
+
+def check_casino_text(guild: discord.Guild, channel: discord.abc.GuildChannel):
+    if not guild or not channel:
+        return True, None
+    if "casino" not in channel.name.lower():
+        ch = get_casino_channel(guild)
+        mention = ch.mention if ch else "**#casino**"
+        return False, f"🎰 Economy & casino commands can only be used in {mention}!"
+    return True, None
+
 async def send_modlog(guild: discord.Guild, title: str, description: str, color=discord.Color.blurple()):
     ch_id = get_config(guild.id).get("modlog_channel")
     if ch_id:
@@ -245,7 +279,7 @@ async def update_member_counter(guild: discord.Guild):
                 pass
 
 # ==========================================
-# 4. PERSISTENT BUTTON ROLES & BLACKJACK VIEW
+# 4. INTERACTIVE UI COMPONENTS (ROLES, BJ, HELP)
 # ==========================================
 class RoleButton(discord.ui.Button):
     def __init__(self, role_id: int, label: str):
@@ -272,13 +306,110 @@ class RolePanelView(discord.ui.View):
         for r_id, label in roles_list[:25]:
             self.add_item(RoleButton(r_id, label))
 
+class HelpMenuView(discord.ui.View):
+    def __init__(self, user: discord.Member):
+        super().__init__(timeout=90.0)
+        self.user = user
+        self.page = "casino"
+
+    def build_embed(self):
+        if self.page == "casino":
+            em = ui_embed(
+                "🎰 Casino, Banking & Shop",
+                "Use `/command` or `!command` inside **#casino**.",
+                discord.Color.gold(),
+                "Page 1/3 • Casino & Economy",
+                self.user
+            )
+            em.add_field(
+                name="💵 Banking & Income",
+                value="`/balance` • `/daily` • `/work` • `/crime`\n`/deposit <amt>` • `/withdraw <amt>` • `/give @user <amt>`",
+                inline=False
+            )
+            em.add_field(
+                name="🎲 Games (Suspense Mode)",
+                value="`/slots <bet>` • `/cf <bet> <heads|tails>`\n`/roulette <bet> <red|black|green>` • `/bj <bet>`",
+                inline=False
+            )
+            em.add_field(
+                name="🛒 Shop, PvP & Ranks",
+                value="`/shop` • `/buy <item>` • `/inv` • `/openbox`\n`/rob @user` (10m CD) • `/bounty @user <amt>` • `/lb` • `/rank`",
+                inline=False
+            )
+            return em
+        elif self.page == "utility":
+            em = ui_embed(
+                "🛠️ Utility, Tags & Fun",
+                "General server & social commands.",
+                discord.Color.blurple(),
+                "Page 2/3 • Utilities",
+                self.user
+            )
+            em.add_field(
+                name="💬 Chat & Reminders",
+                value="`!afk [reason]` • `!remind <10m> <msg>` • `!poll \"Q\" \"A\" \"B\"`\n`!snipe` • `!editsnipe` • `!tag <name>` • `!tag create/delete/list`",
+                inline=False
+            )
+            em.add_field(
+                name="ℹ️ Server & User Info",
+                value="`!ping` • `!avatar [@user]` • `!userinfo [@user]` • `!serverinfo` • `!roleinfo @role`",
+                inline=False
+            )
+            return em
+        else:
+            em = ui_embed(
+                "🛡️ Moderation & Admin Controls",
+                "Server protection, lockdown, and economy administration.",
+                discord.Color.red(),
+                "Page 3/3 • Staff & Owner",
+                self.user
+            )
+            em.add_field(
+                name="🚨 Lockdown & Mod",
+                value="`!lockdown` • `!unlockdown` • `!lockdownignore #ch`\n`!kick` • `!ban` • `!tempban` • `!unban` • `!mute` • `!unmute`\n`!warn` • `!warnings` • `!clearwarns` • `!note` • `!notes` • `!purge`",
+                inline=False
+            )
+            em.add_field(
+                name="⚙️ Channels, Roles & Economy Admin",
+                value="`/reseteconomy [@user]` • `!setup` • `!automod` • `!badword`\n`!trigger` • `!addrolebutton` • `!rolepanel` • `!reactionrole` • `!sticky`",
+                inline=False
+            )
+            if is_bot_owner(self.user):
+                em.add_field(
+                    name="👑 Owner Controls",
+                    value="`!infmoney [@user] [amt]` • `!rig <win|always|lose|off> [@user]`",
+                    inline=False
+                )
+            return em
+
+    async def _switch(self, interaction: discord.Interaction, page: str):
+        if interaction.user.id != self.user.id:
+            return await interaction.response.send_message("🚫 Run `/help` or `!help` to open your own menu.", ephemeral=True)
+        self.page = page
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🎰 Casino", style=discord.ButtonStyle.success)
+    async def btn_casino(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._switch(interaction, "casino")
+
+    @discord.ui.button(label="🛠️ Utility", style=discord.ButtonStyle.primary)
+    async def btn_utility(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._switch(interaction, "utility")
+
+    @discord.ui.button(label="🛡️ Mod & Admin", style=discord.ButtonStyle.danger)
+    async def btn_mod(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._switch(interaction, "mod")
+
 class BlackjackView(discord.ui.View):
-    def __init__(self, ctx, bet: int, rig_mode=None):
+    def __init__(self, guild: discord.Guild, player_member: discord.Member, channel: discord.abc.Messageable, bet: int, rig_mode=None):
         super().__init__(timeout=45.0)
-        self.ctx = ctx
+        self.guild = guild
+        self.player_member = player_member
+        self.channel = channel
         self.bet = bet
         self.rig_mode = rig_mode
         self.finished = False
+        self.message = None
 
         suits = ["♠️", "♥️", "♦️", "♣️"]
         ranks = [("2", 2), ("3", 3), ("4", 4), ("5", 5), ("6", 6), ("7", 7), ("8", 8),
@@ -312,15 +443,14 @@ class BlackjackView(discord.ui.View):
     def build_embed(self, status_text: str, color=discord.Color.blurple(), reveal_dealer=False):
         ps = self.hand_score(self.player)
         ds = self.hand_score(self.dealer) if reveal_dealer else self.dealer[0][1]
-        em = discord.Embed(title="🃏 High-Stakes Blackjack", description=status_text, color=color)
-        em.add_field(name=f"👤 {self.ctx.author.display_name}'s Hand ({ps})", value=self.format_hand(self.player), inline=False)
-        em.add_field(name=f"🎩 Dealer's Hand ({ds if reveal_dealer else f'{ds} + ?'})", value=self.format_hand(self.dealer, hide_second=not reveal_dealer), inline=False)
-        em.set_footer(text=f"Wager: ${self.bet:,}")
+        em = ui_embed("🃏 High-Stakes Blackjack", status_text, color, f"Table Wager: ${self.bet:,}", self.player_member)
+        em.add_field(name=f"👤 {self.player_member.display_name} • `{ps}`", value=self.format_hand(self.player), inline=False)
+        em.add_field(name=f"🎩 Dealer • `{ds if reveal_dealer else f'{ds} + ?'}`", value=self.format_hand(self.dealer, hide_second=not reveal_dealer), inline=False)
         return em
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.ctx.author.id:
-            await interaction.response.send_message("🚫 This isn't your Blackjack table! Start your own with `!bj <bet>`.", ephemeral=True)
+        if interaction.user.id != self.player_member.id:
+            await interaction.response.send_message("🚫 This isn't your Blackjack table! Start your own with `/bj <bet>` or `!bj <bet>`.", ephemeral=True)
             return False
         return True
 
@@ -338,19 +468,17 @@ class BlackjackView(discord.ui.View):
             await asyncio.sleep(1.2)
 
         ps, ds = self.hand_score(self.player), self.hand_score(self.dealer)
-        ud = get_user_data(self.ctx.guild.id, self.ctx.author.id)
+        ud = get_user_data(self.guild.id, self.player_member.id)
         if ds > 21 or ps > ds:
             new_bal = ud["balance"] + self.bet
-            update_user_data(self.ctx.guild.id, self.ctx.author.id, balance=new_bal)
-            w_str = "bal:infinite" if is_bot_owner(self.ctx.author) else f"${new_bal:,}"
-            msg, color = f"🎉 **YOU WIN +${self.bet:,}!**\nNew Wallet: **{w_str}**", discord.Color.green()
+            update_user_data(self.guild.id, self.player_member.id, balance=new_bal)
+            msg, color = f"🎉 **YOU WIN +${self.bet:,}!**\n💵 **New Wallet:** `{fmt_money(new_bal, self.player_member)}`", discord.Color.green()
         elif ps < ds:
             new_bal = max(0, ud["balance"] - self.bet)
-            update_user_data(self.ctx.guild.id, self.ctx.author.id, balance=new_bal)
-            w_str = "bal:infinite" if is_bot_owner(self.ctx.author) else f"${new_bal:,}"
-            msg, color = f"💀 **DEALER WINS! You lost -${self.bet:,}.**\nNew Wallet: **{w_str}**", discord.Color.red()
+            update_user_data(self.guild.id, self.player_member.id, balance=new_bal)
+            msg, color = f"💀 **DEALER WINS!** Lost **-${self.bet:,}**.\n💵 **New Wallet:** `{fmt_money(new_bal, self.player_member)}`", discord.Color.red()
         else:
-            msg, color = f"🤝 **PUSH (TIE)!** Your **${self.bet:,}** bet was returned.", discord.Color.light_grey()
+            msg, color = f"🤝 **PUSH (TIE)!** Your **${self.bet:,}** wager was returned.", discord.Color.light_grey()
         await interaction.edit_original_response(embed=self.build_embed(msg, color, reveal_dealer=True), view=self)
         self.stop()
 
@@ -365,19 +493,18 @@ class BlackjackView(discord.ui.View):
             self.finished = True
             for item in self.children:
                 item.disabled = True
-            ud = get_user_data(self.ctx.guild.id, self.ctx.author.id)
+            ud = get_user_data(self.guild.id, self.player_member.id)
             new_bal = max(0, ud["balance"] - self.bet)
-            update_user_data(self.ctx.guild.id, self.ctx.author.id, balance=new_bal)
-            w_str = "bal:infinite" if is_bot_owner(self.ctx.author) else f"${new_bal:,}"
+            update_user_data(self.guild.id, self.player_member.id, balance=new_bal)
             await interaction.response.edit_message(
-                embed=self.build_embed(f"💥 **BUST! ({ps})** Lost **-${self.bet:,}**.\nNew Wallet: **{w_str}**", discord.Color.red(), reveal_dealer=True),
+                embed=self.build_embed(f"💥 **BUST ({ps})!** Lost **-${self.bet:,}**.\n💵 **New Wallet:** `{fmt_money(new_bal, self.player_member)}`", discord.Color.red(), reveal_dealer=True),
                 view=self
             )
             self.stop()
         elif ps == 21:
             await self.resolve_dealer(interaction)
         else:
-            await interaction.response.edit_message(embed=self.build_embed("Choose your next move:", discord.Color.blurple(), reveal_dealer=False), view=self)
+            await interaction.response.edit_message(embed=self.build_embed("Choose your action below:", discord.Color.blurple(), reveal_dealer=False), view=self)
 
     @discord.ui.button(label="🛑 Stand", style=discord.ButtonStyle.secondary)
     async def stand_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -385,8 +512,8 @@ class BlackjackView(discord.ui.View):
 
     @discord.ui.button(label="💰 Double Down", style=discord.ButtonStyle.success, custom_id="bj_double")
     async def double_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ud = get_user_data(self.ctx.guild.id, self.ctx.author.id)
-        if not is_bot_owner(self.ctx.author) and ud["balance"] < self.bet * 2:
+        ud = get_user_data(self.guild.id, self.player_member.id)
+        if not is_bot_owner(self.player_member) and ud["balance"] < self.bet * 2:
             return await interaction.response.send_message("❌ Not enough wallet cash to Double Down!", ephemeral=True)
         self.bet *= 2
         self.player.append(self.deck.pop())
@@ -396,10 +523,9 @@ class BlackjackView(discord.ui.View):
             for item in self.children:
                 item.disabled = True
             new_bal = max(0, ud["balance"] - self.bet)
-            update_user_data(self.ctx.guild.id, self.ctx.author.id, balance=new_bal)
-            w_str = "bal:infinite" if is_bot_owner(self.ctx.author) else f"${new_bal:,}"
+            update_user_data(self.guild.id, self.player_member.id, balance=new_bal)
             await interaction.response.edit_message(
-                embed=self.build_embed(f"💥 **DOUBLED & BUSTED! ({ps})** Lost **-${self.bet:,}**.\nNew Wallet: **{w_str}**", discord.Color.red(), reveal_dealer=True),
+                embed=self.build_embed(f"💥 **DOUBLED & BUSTED ({ps})!** Lost **-${self.bet:,}**.\n💵 **New Wallet:** `{fmt_money(new_bal, self.player_member)}`", discord.Color.red(), reveal_dealer=True),
                 view=self
             )
             self.stop()
@@ -410,16 +536,264 @@ class BlackjackView(discord.ui.View):
         if not self.finished:
             for item in self.children:
                 item.disabled = True
-            ud = get_user_data(self.ctx.guild.id, self.ctx.author.id)
+            ud = get_user_data(self.guild.id, self.player_member.id)
             new_bal = max(0, ud["balance"] - self.bet)
-            update_user_data(self.ctx.guild.id, self.ctx.author.id, balance=new_bal)
+            update_user_data(self.guild.id, self.player_member.id, balance=new_bal)
             try:
-                await self.message.edit(embed=self.build_embed(f"⏳ **Timed out!** Forfeited **-${self.bet:,}**.", discord.Color.red(), reveal_dealer=True), view=self)
+                if self.message:
+                    await self.message.edit(embed=self.build_embed(f"⏳ **Timed out!** Forfeited **-${self.bet:,}**.", discord.Color.red(), reveal_dealer=True), view=self)
             except Exception:
                 pass
 
 # ==========================================
-# 5. GLOBAL CHANNEL CHECK (#casino LOCK)
+# 5. SHARED ECONOMY & CASINO LOGIC (SLASH + PREFIX)
+# ==========================================
+async def run_balance(guild: discord.Guild, target: discord.Member):
+    ud = get_user_data(guild.id, target.id)
+    owner = is_bot_owner(target)
+    em = ui_embed(f"💰 {target.display_name}'s Finances", "", discord.Color.green(), f"Net Worth: {'Infinite' if owner else f'${ud[\"balance\"] + ud[\"bank\"]:,}'}", target)
+    em.set_thumbnail(url=target.display_avatar.url)
+    em.add_field(name="💵 Wallet", value=f"`{fmt_money(ud['balance'], target)}`", inline=True)
+    em.add_field(name="🏦 Bank", value=f"`${ud['bank']:,}`", inline=True)
+    em.add_field(name="🎯 Bounty", value=f"`${ud['bounty']:,}`", inline=True)
+    return em
+
+async def run_daily(guild: discord.Guild, member: discord.Member):
+    ud = get_user_data(guild.id, member.id)
+    now = int(time.time())
+    if not is_bot_owner(member) and now - ud["last_daily"] < 86400:
+        rem = 86400 - (now - ud["last_daily"])
+        return None, f"⏳ Come back in **{rem // 3600}h {(rem % 3600) // 60}m**!"
+    reward = random.randint(500, 1000)
+    new_bal = ud["balance"] + reward
+    update_user_data(guild.id, member.id, balance=new_bal, last_daily=now)
+    return ui_embed("💵 Daily Reward Claimed", f"Collected **+${reward:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.green(), author=member), None
+
+async def run_work(guild: discord.Guild, member: discord.Member):
+    ud = get_user_data(guild.id, member.id)
+    now = int(time.time())
+    if not is_bot_owner(member) and now - ud["last_work"] < 1800:
+        rem = 1800 - (now - ud["last_work"])
+        return None, f"⏳ Work again in **{rem // 60}m {rem % 60}s**."
+    earned = random.randint(150, 450)
+    new_bal = ud["balance"] + earned
+    update_user_data(guild.id, member.id, balance=new_bal, last_work=now)
+    return ui_embed("💼 Shift Complete", f"Earned **+${earned:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.green(), author=member), None
+
+async def run_crime(guild: discord.Guild, member: discord.Member, edit_fn):
+    ud = get_user_data(guild.id, member.id)
+    now = int(time.time())
+    if not is_bot_owner(member) and now - ud["last_crime"] < 3600:
+        rem = 3600 - (now - ud["last_crime"])
+        return f"⏳ Lay low for **{rem // 60}m {rem % 60}s**."
+
+    await edit_fn(ui_embed("🕵️ Breaking into the Vault...", "🔍 *Bypassing laser sensors...*", discord.Color.dark_grey(), author=member))
+    await asyncio.sleep(1.2)
+    await edit_fn(ui_embed("🕵️ Cracking the Safe...", "🔐 *Listening for the final tumbler click...*", discord.Color.orange(), author=member))
+    await asyncio.sleep(1.3)
+
+    rig_mode = consume_rig(guild.id, member.id)
+    c.execute("SELECT quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND item_name = 'Lucky Coin'", (guild.id, member.id))
+    has_coin = (c.fetchone() or [0])[0] > 0
+    won = True if (rig_mode == "win" or is_bot_owner(member)) else (False if rig_mode == "lose" else (random.random() < (0.60 if has_coin else 0.45)))
+
+    if won:
+        loot = random.randint(400, 1200)
+        new_bal = ud["balance"] + loot
+        update_user_data(guild.id, member.id, balance=new_bal, last_crime=now)
+        await edit_fn(ui_embed("💰 Heist Succeeded!", f"Escaped with **+${loot:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.green(), author=member))
+    else:
+        fine = min(ud["balance"], random.randint(200, 500))
+        new_bal = max(0, ud["balance"] - fine)
+        update_user_data(guild.id, member.id, balance=new_bal, last_crime=now)
+        await edit_fn(ui_embed("🚓 BUSTED!", f"Paid a **-${fine:,}** fine.\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.red(), author=member))
+    return None
+
+async def run_slots(guild: discord.Guild, member: discord.Member, bet_str: str, edit_fn):
+    ud = get_user_data(guild.id, member.id)
+    amt = parse_bet(bet_str, ud["balance"])
+    if amt <= 0 or (not is_bot_owner(member) and amt > ud["balance"]):
+        return "❌ Invalid bet amount. Use a number, `k`/`m`/`b`/`t`, `half`, or `all`."
+
+    rig_mode = consume_rig(guild.id, member.id)
+    emojis = ["🍒", "🍋", "🍇", "🔔", "💎", "7️⃣"]
+    if rig_mode == "win" or is_bot_owner(member):
+        r = ["7️⃣", "7️⃣", "7️⃣"]
+    elif rig_mode == "lose":
+        r = ["🍒", "🍋", "🍇"]
+    else:
+        r = [random.choice(emojis) for _ in range(3)]
+
+    def slot_em(disp, status, color=discord.Color.gold()):
+        em = ui_embed("🎰 HIGH-ROLLER SLOTS", "", color, f"Wager: ${amt:,}", member)
+        em.add_field(name="━━━━━━ REELS ━━━━━━", value=f"## ➔  | {disp[0]} | {disp[1]} | {disp[2]} |  ⬅️", inline=False)
+        em.add_field(name="Status", value=status, inline=False)
+        return em
+
+    await edit_fn(slot_em(["❓", "❓", "❓"], "🔄 **Spinning all reels...**", discord.Color.blurple()))
+    await asyncio.sleep(1.0)
+    await edit_fn(slot_em([r[0], "❓", "❓"], "🔒 **Reel 1 locked! Two left...**", discord.Color.blurple()))
+    await asyncio.sleep(1.0)
+    await edit_fn(slot_em([r[0], r[1], "❓"], "🔥 **Reel 2 locked! Holding breath for Reel 3...**", discord.Color.orange()))
+    await asyncio.sleep(1.2)
+
+    if r[0] == r[1] == r[2]:
+        mult = 10 if r[0] == "7️⃣" else 5
+        win = amt * mult
+        new_bal = ud["balance"] + win
+        update_user_data(guild.id, member.id, balance=new_bal)
+        await edit_fn(slot_em(r, f"🎉 **MEGA JACKPOT ({mult}x)!** Won **+${win:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.gold()))
+    elif r[0] == r[1] or r[1] == r[2] or r[0] == r[2]:
+        profit = int(amt * 1.5) - amt
+        new_bal = ud["balance"] + profit
+        update_user_data(guild.id, member.id, balance=new_bal)
+        await edit_fn(slot_em(r, f"✨ **DOUBLE MATCH!** Won **+${profit:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.green()))
+    else:
+        new_bal = max(0, ud["balance"] - amt)
+        update_user_data(guild.id, member.id, balance=new_bal)
+        await edit_fn(slot_em(r, f"💀 **NO MATCH!** Lost **-${amt:,}**.\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.red()))
+    return None
+
+async def run_coinflip(guild: discord.Guild, member: discord.Member, bet_str: str, side: str, edit_fn):
+    ud = get_user_data(guild.id, member.id)
+    amt = parse_bet(bet_str, ud["balance"])
+    s = side.lower().strip()
+    if s not in ("heads", "tails", "h", "t"):
+        return "❌ Choose `heads` or `tails`."
+    if amt <= 0 or (not is_bot_owner(member) and amt > ud["balance"]):
+        return "❌ Invalid bet amount."
+
+    choice = "heads" if s in ("heads", "h") else "tails"
+    other = "tails" if choice == "heads" else "heads"
+
+    await edit_fn(ui_embed("🪙 High-Stakes Coin Flip", f"**Wager:** `${amt:,}` • **Call:** `{choice.upper()}`\n\n🔄 *Flipping the heavy gold coin high into the air...*", discord.Color.blurple(), author=member))
+    await asyncio.sleep(1.1)
+    await edit_fn(ui_embed("🪙 High-Stakes Coin Flip", f"**Wager:** `${amt:,}` • **Call:** `{choice.upper()}`\n\n💫 *Spinning rapidly at peak height...*", discord.Color.gold(), author=member))
+    await asyncio.sleep(1.1)
+    await edit_fn(ui_embed("🪙 High-Stakes Coin Flip", f"**Wager:** `${amt:,}` • **Call:** `{choice.upper()}`\n\n🔥 *Slapping down onto the felt table...*", discord.Color.orange(), author=member))
+    await asyncio.sleep(1.2)
+
+    rig_mode = consume_rig(guild.id, member.id)
+    result = choice if (rig_mode == "win" or is_bot_owner(member)) else (other if rig_mode == "lose" else random.choice(["heads", "tails"]))
+
+    if choice == result:
+        new_bal = ud["balance"] + amt
+        update_user_data(guild.id, member.id, balance=new_bal)
+        await edit_fn(ui_embed(f"🎉 IT LANDED ON {result.upper()}!", f"You called **{choice.upper()}** and won **+${amt:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.green(), author=member))
+    else:
+        new_bal = max(0, ud["balance"] - amt)
+        update_user_data(guild.id, member.id, balance=new_bal)
+        await edit_fn(ui_embed(f"💀 IT LANDED ON {result.upper()}!", f"You called **{choice.upper()}** and lost **-${amt:,}**.\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.red(), author=member))
+    return None
+
+async def run_roulette(guild: discord.Guild, member: discord.Member, bet_str: str, color_str: str, edit_fn):
+    ud = get_user_data(guild.id, member.id)
+    amt = parse_bet(bet_str, ud["balance"])
+    c_low = color_str.lower().strip()
+    if c_low not in ("red", "black", "green", "r", "b", "g"):
+        return "❌ Choose `red`, `black`, or `green`."
+    if amt <= 0 or (not is_bot_owner(member) and amt > ud["balance"]):
+        return "❌ Invalid bet amount."
+
+    color_map = {"r": "red", "red": "red", "b": "black", "black": "black", "g": "green", "green": "green"}
+    chosen = color_map[c_low]
+
+    await edit_fn(ui_embed("🎡 Casino Roulette", f"**Wager:** `${amt:,}` • **Pick:** `{chosen.upper()}`\n\n🔄 `🔴 ➔ ⚫ ➔ 🔴 ➔ ⚫ ➔ 🟢` *Croupier spins the wheel fast...*", discord.Color.blurple(), author=member))
+    await asyncio.sleep(1.1)
+    await edit_fn(ui_embed("🎡 Casino Roulette", f"**Wager:** `${amt:,}` • **Pick:** `{chosen.upper()}`\n\n💫 `⚫ ➔ 🔴 ➔ 🟢 ➔ ⚫ ➔ 🔴` *Ivory ball bouncing wildly across the rim...*", discord.Color.gold(), author=member))
+    await asyncio.sleep(1.2)
+    await edit_fn(ui_embed("🎡 Casino Roulette", f"**Wager:** `${amt:,}` • **Pick:** `{chosen.upper()}`\n\n🔥 `🔴 ➔ ⚫ ➔ 🟢` *Ball losing momentum... dropping into the final pocket...*", discord.Color.orange(), author=member))
+    await asyncio.sleep(1.3)
+
+    rig_mode = consume_rig(guild.id, member.id)
+    if rig_mode == "win" or is_bot_owner(member):
+        roll = chosen
+    elif rig_mode == "lose":
+        roll = "black" if chosen != "black" else "red"
+    else:
+        roll = random.choices(["red", "black", "green"], weights=[48, 48, 4])[0]
+
+    ball_icon = "🔴" if roll == "red" else ("⚫" if roll == "black" else "🟢")
+    if chosen == roll:
+        mult = 14 if roll == "green" else 2
+        profit = (amt * mult) - amt
+        new_bal = ud["balance"] + profit
+        update_user_data(guild.id, member.id, balance=new_bal)
+        await edit_fn(ui_embed(f"🎉 {ball_icon} LANDED ON {roll.upper()}!", f"Multiplier: **{mult}x** — Won **+${profit:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.green(), author=member))
+    else:
+        new_bal = max(0, ud["balance"] - amt)
+        update_user_data(guild.id, member.id, balance=new_bal)
+        await edit_fn(ui_embed(f"💀 {ball_icon} LANDED ON {roll.upper()}!", f"Lost **-${amt:,}**.\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.red(), author=member))
+    return None
+
+async def run_rob(guild: discord.Guild, robber_member: discord.Member, target: discord.Member, edit_fn):
+    if target.id == robber_member.id:
+        return "❌ You can't rob yourself."
+
+    robber = get_user_data(guild.id, robber_member.id)
+    now = int(time.time())
+    if not is_bot_owner(robber_member) and now - robber["last_rob"] < 600:
+        rem = 600 - (now - robber["last_rob"])
+        return f"⏳ You must wait **{rem // 60}m {rem % 60}s** before attempting another robbery!"
+
+    victim = get_user_data(guild.id, target.id)
+    await edit_fn(ui_embed("🦹 Sneaking up on target...", f"👣 *Creeping silently behind **{target.display_name}**...*", discord.Color.dark_grey(), author=robber_member))
+    await asyncio.sleep(1.2)
+    await edit_fn(ui_embed("🦹 Pickpocketing...", f"✋ *Slipping hand into **{target.display_name}**'s pocket...*", discord.Color.orange(), author=robber_member))
+    await asyncio.sleep(1.3)
+
+    rig_mode = consume_rig(guild.id, robber_member.id)
+    if is_kratos(target) and not is_bot_owner(robber_member):
+        won = random.random() < 0.0001
+    else:
+        won = True if (rig_mode == "win" or is_bot_owner(robber_member)) else (False if rig_mode == "lose" else (random.random() < 0.45))
+
+    if won or is_bot_owner(robber_member):
+        stolen = random.randint(50, max(50, int(victim["balance"] * 0.4))) if victim["balance"] >= 200 else 1000
+        bounty_payout = victim["bounty"]
+        new_robber_bal = robber["balance"] + stolen + bounty_payout
+        update_user_data(guild.id, robber_member.id, balance=new_robber_bal, last_rob=now)
+        update_user_data(guild.id, target.id, balance=max(0, victim["balance"] - stolen), bounty=0)
+        extra = f"\n🎯 Claimed **+${bounty_payout:,}** bounty!" if bounty_payout > 0 else ""
+        await edit_fn(ui_embed("🦹 ROBBERY SUCCESSFUL!", f"Stole **${stolen:,}** from **{target.display_name}**!{extra}\n💵 **New Wallet:** `{fmt_money(new_robber_bal, robber_member)}`", discord.Color.green(), author=robber_member))
+    else:
+        fine = min(robber["balance"], 250)
+        new_robber_bal = max(0, robber["balance"] - fine)
+        update_user_data(guild.id, robber_member.id, balance=new_robber_bal, last_rob=now)
+        await edit_fn(ui_embed("🚓 CAUGHT RED-HANDED!", f"Paid a **-${fine:,}** fine.\n💵 **New Wallet:** `{fmt_money(new_robber_bal, robber_member)}`", discord.Color.red(), author=robber_member))
+    return None
+
+async def run_openbox(guild: discord.Guild, member: discord.Member, edit_fn):
+    c.execute("SELECT quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND item_name = 'Mystery Box'", (guild.id, member.id))
+    row = c.fetchone()
+    if not row or row[0] <= 0:
+        return "📦 You don't have any Mystery Boxes! Buy one with `/shop` or `!shop`."
+    c.execute("UPDATE inventory SET quantity = quantity - 1 WHERE guild_id = ? AND user_id = ? AND item_name = 'Mystery Box'", (guild.id, member.id))
+    conn.commit()
+
+    await edit_fn(ui_embed("📦 Opening Mystery Box...", "🔄 *Shaking the box... something heavy rattles inside...*", discord.Color.blurple(), author=member))
+    await asyncio.sleep(1.1)
+    await edit_fn(ui_embed("✨ Breaking the Seal...", "💫 *Golden light glowing through the cracks...*", discord.Color.orange(), author=member))
+    await asyncio.sleep(1.2)
+
+    rig_mode = consume_rig(guild.id, member.id)
+    prize = 50000 if (rig_mode == "win" or is_bot_owner(member)) else (100 if rig_mode == "lose" else random.randint(500, 4000))
+    ud = get_user_data(guild.id, member.id)
+    new_bal = ud["balance"] + prize
+    update_user_data(guild.id, member.id, balance=new_bal)
+    await edit_fn(ui_embed("🎁 MYSTERY BOX OPENED!", f"Found **+${prize:,}** inside!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.gold(), author=member))
+    return None
+
+def run_reseteconomy(guild: discord.Guild, member: discord.Member = None):
+    if member:
+        update_user_data(guild.id, member.id, balance=500, bank=0)
+        return ui_embed("♻️ Economy Reset", f"Reset **{member.display_name}'s** wallet to `$500` and bank to `$0`.", discord.Color.red())
+    c.execute("UPDATE users SET balance = 500, bank = 0 WHERE guild_id = ?", (guild.id,))
+    conn.commit()
+    return ui_embed("♻️ Economy Reset", "All player wallets have been reset to `$500` and banks to `$0`.", discord.Color.red())
+
+# ==========================================
+# 6. GLOBAL CHANNEL CHECK (#casino LOCK FOR PREFIX)
 # ==========================================
 CASINO_COMMANDS = {
     "balance", "bal", "daily", "work", "crime", "deposit", "dep", "withdraw", "with",
@@ -432,15 +806,15 @@ CASINO_COMMANDS = {
 async def restrict_casino_channel(ctx: commands.Context):
     if not ctx.guild or not ctx.command:
         return True
-    if ctx.command.name in CASINO_COMMANDS and "casino" not in ctx.channel.name.lower():
-        casino_ch = next((ch for ch in ctx.guild.text_channels if "casino" in ch.name.lower()), None)
-        mention = casino_ch.mention if casino_ch else "**#casino**"
-        await ctx.send(f"🎰 Economy & casino commands can only be used in {mention}!", delete_after=6)
-        return False
+    if ctx.command.name in CASINO_COMMANDS:
+        ok, err_msg = check_casino_text(ctx.guild, ctx.channel)
+        if not ok:
+            await ctx.send(err_msg, delete_after=6)
+            return False
     return True
 
 # ==========================================
-# 6. EVENTS
+# 7. EVENTS
 # ==========================================
 @bot.event
 async def on_ready():
@@ -450,6 +824,11 @@ async def on_ready():
         rows = c.fetchall()
         if rows:
             bot.add_view(RolePanelView(rows))
+    try:
+        synced = await bot.tree.sync()
+        print(f"✅ Synced {len(synced)} slash commands.")
+    except Exception as e:
+        print(f"Slash sync warning: {e}")
     print(f"✅ Logged in as {bot.user} (ID: {bot.user.id})")
 
 @bot.event
@@ -463,7 +842,7 @@ async def on_command_error(ctx: commands.Context, error):
     elif isinstance(error, (commands.MemberNotFound, commands.RoleNotFound, commands.ChannelNotFound)):
         await ctx.send("❌ Could not find that member, role, or channel.", delete_after=6)
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send(f"⚠️ Missing argument: `{error.param.name}`. Check `!help`.", delete_after=7)
+        await ctx.send(f"⚠️ Missing argument: `{error.param.name}`. Check `!help` or `/help`.", delete_after=7)
     elif isinstance(error, commands.BadArgument):
         await ctx.send("⚠️ Invalid argument provided. Check your numbers or mentions.", delete_after=7)
     else:
@@ -482,7 +861,7 @@ async def on_member_join(member: discord.Member):
     if cfg["welcome_channel"]:
         ch = member.guild.get_channel(cfg["welcome_channel"])
         if ch:
-            embed = discord.Embed(title="👋 Welcome!", description=format_vars(cfg["welcome_msg"], member=member, guild=member.guild), color=discord.Color.green())
+            embed = ui_embed("👋 Welcome!", format_vars(cfg["welcome_msg"], member=member, guild=member.guild), discord.Color.green())
             embed.set_thumbnail(url=member.display_avatar.url)
             await ch.send(embed=embed)
     await update_member_counter(member.guild)
@@ -494,7 +873,7 @@ async def on_member_remove(member: discord.Member):
     if cfg["leave_channel"]:
         ch = member.guild.get_channel(cfg["leave_channel"])
         if ch:
-            await ch.send(embed=discord.Embed(title="🚪 Member Left", description=format_vars(cfg["leave_msg"], member=member, guild=member.guild), color=discord.Color.orange()))
+            await ch.send(embed=ui_embed("🚪 Member Left", format_vars(cfg["leave_msg"], member=member, guild=member.guild), discord.Color.orange()))
     await update_member_counter(member.guild)
     await send_modlog(member.guild, "📤 Member Left", f"**{member}** (`{member.id}`)", discord.Color.orange())
 
@@ -698,7 +1077,7 @@ async def on_message(message: discord.Message):
             new_lvl = ud["level"] + 1
             reward = new_lvl * 250
             update_user_data(g_id, u_id, xp=0, level=new_lvl, balance=ud["balance"] + reward)
-            casino_ch = next((ch for ch in message.guild.text_channels if "casino" in ch.name.lower()), None)
+            casino_ch = get_casino_channel(message.guild)
             await (casino_ch or message.channel).send(f"🎉 {message.author.mention} leveled up to **Level {new_lvl}** and earned **${reward:,}**!")
         else:
             update_user_data(g_id, u_id, xp=new_xp)
@@ -723,7 +1102,7 @@ async def delayed_delete(message: discord.Message, delay: int):
         pass
 
 # ==========================================
-# 7. OWNER COMMANDS (!infmoney, !rig) - FULLY HIDDEN
+# 8. OWNER COMMANDS (!infmoney, !rig) - HIDDEN
 # ==========================================
 @bot.command()
 async def infmoney(ctx, target_or_amount: str = None, amount: int = MAX_BET):
@@ -754,7 +1133,7 @@ async def rig(ctx, mode: str = "win", target: discord.Member = None):
         pass
 
 # ==========================================
-# 8. SERVER LOCKDOWN & UNLOCKDOWN
+# 9. SERVER LOCKDOWN & MODERATION
 # ==========================================
 @bot.command()
 @commands.has_permissions(administrator=True)
@@ -794,8 +1173,7 @@ async def lockdown(ctx, *, reason: str = "Emergency Server Lockdown"):
             pass
     conn.commit()
     update_config(ctx.guild.id, is_locked_down=1)
-    embed = discord.Embed(title="🚨 SERVER LOCKDOWN ACTIVATED", description=f"**Reason:** {reason}\n**Channels Locked:** {locked_count}\n**Moderator:** {ctx.author.mention}", color=discord.Color.dark_red())
-    await status_msg.edit(content=None, embed=embed)
+    await status_msg.edit(content=None, embed=ui_embed("🚨 SERVER LOCKDOWN ACTIVATED", f"**Reason:** {reason}\n**Channels Locked:** {locked_count}\n**Moderator:** {ctx.author.mention}", discord.Color.dark_red()))
     await send_modlog(ctx.guild, "🚨 Server Lockdown", f"**Moderator:** {ctx.author}\n**Locked Channels:** {locked_count}\n**Reason:** {reason}", discord.Color.dark_red())
 
 @bot.command()
@@ -822,11 +1200,8 @@ async def unlockdown(ctx):
     c.execute("DELETE FROM lockdown_backups WHERE guild_id = ?", (ctx.guild.id,))
     conn.commit()
     update_config(ctx.guild.id, is_locked_down=0)
-    await status_msg.edit(content=None, embed=discord.Embed(title="🔓 SERVER LOCKDOWN LIFTED", description=f"Restored **{restored_count}** channels.", color=discord.Color.green()))
+    await status_msg.edit(content=None, embed=ui_embed("🔓 SERVER LOCKDOWN LIFTED", f"Restored **{restored_count}** channels.", discord.Color.green()))
 
-# ==========================================
-# 9. MODERATION & CARL-BOT UTILITIES
-# ==========================================
 @bot.command()
 @commands.has_permissions(kick_members=True)
 async def kick(ctx, member: discord.Member, *, reason="No reason provided"):
@@ -889,7 +1264,7 @@ async def warnings(ctx, member: discord.Member = None):
     if not rows:
         return await ctx.send(f"✅ **{member.display_name}** has no warnings.")
     desc = "\n".join([f"**#{r[0]}** - {r[2]} (by <@{r[1]}>, <t:{r[3]}:R>)" for r in rows])
-    await ctx.send(embed=discord.Embed(title=f"⚠️ Warnings for {member.display_name}", description=desc, color=discord.Color.gold()))
+    await ctx.send(embed=ui_embed(f"⚠️ Warnings for {member.display_name}", desc, discord.Color.gold()))
 
 @bot.command()
 @commands.has_permissions(manage_messages=True)
@@ -913,7 +1288,7 @@ async def notes(ctx, member: discord.Member):
     if not rows:
         return await ctx.send(f"📝 No notes for **{member.display_name}**.")
     desc = "\n".join([f"**#{r[0]}** - {r[2]} (by <@{r[1]}>, <t:{r[3]}:R>)" for r in rows])
-    await ctx.send(embed=discord.Embed(title=f"📝 Mod Notes: {member.display_name}", description=desc, color=discord.Color.blurple()))
+    await ctx.send(embed=ui_embed(f"📝 Mod Notes: {member.display_name}", desc, discord.Color.blurple()))
 
 @bot.command()
 @commands.has_permissions(manage_messages=True)
@@ -1094,7 +1469,7 @@ async def rolepanel(ctx, *, title="Self-Assignable Roles"):
     rows = c.fetchall()
     if not rows:
         return await ctx.send("No buttons configured!")
-    await ctx.send(embed=discord.Embed(title=title, description="Click below to toggle roles:", color=discord.Color.blurple()), view=RolePanelView(rows))
+    await ctx.send(embed=ui_embed(title, "Click below to toggle roles:", discord.Color.blurple()), view=RolePanelView(rows))
 
 @bot.command()
 @commands.has_permissions(manage_roles=True)
@@ -1136,13 +1511,7 @@ async def tag_list(ctx):
 @bot.command()
 @commands.has_permissions(administrator=True)
 async def reseteconomy(ctx, member: discord.Member = None):
-    if member:
-        update_user_data(ctx.guild.id, member.id, balance=500, bank=0)
-        await ctx.send(embed=discord.Embed(title="♻️ Economy Reset", description=f"Reset **{member.display_name}'s** wallet to $500 and bank to $0!", color=discord.Color.red()))
-    else:
-        c.execute("UPDATE users SET balance = 500, bank = 0 WHERE guild_id = ?", (ctx.guild.id,))
-        conn.commit()
-        await ctx.send(embed=discord.Embed(title="♻️ Economy Reset", description="All player wallets have been reset to $500 and banks to $0!", color=discord.Color.red()))
+    await ctx.send(embed=run_reseteconomy(ctx.guild, member))
 
 @bot.command()
 @commands.has_permissions(manage_messages=True)
@@ -1178,7 +1547,7 @@ async def poll(ctx, question: str, *options):
     if len(options) < 2 or len(options) > 9:
         return await ctx.send('Usage: `!poll "Question?" "Opt 1" "Opt 2"`')
     emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣"]
-    msg = await ctx.send(embed=discord.Embed(title=f"📊 {question}", description="\n".join([f"{emojis[i]} {o}" for i, o in enumerate(options)]), color=discord.Color.blurple()))
+    msg = await ctx.send(embed=ui_embed(f"📊 {question}", "\n".join([f"{emojis[i]} {o}" for i, o in enumerate(options)]), discord.Color.blurple()))
     for i in range(len(options)):
         await msg.add_reaction(emojis[i])
 
@@ -1188,7 +1557,7 @@ async def giveaway(ctx, duration: str, *, prize: str):
     secs = parse_duration(duration)
     if secs <= 0:
         return await ctx.send("Invalid duration!")
-    msg = await ctx.send(embed=discord.Embed(title="🎉 GIVEAWAY 🎉", description=f"**Prize:** {prize}\nReact with 🎉!\nEnds <t:{int(time.time()) + secs}:R>", color=discord.Color.magenta()))
+    msg = await ctx.send(embed=ui_embed("🎉 GIVEAWAY 🎉", f"**Prize:** {prize}\nReact with 🎉!\nEnds <t:{int(time.time()) + secs}:R>", discord.Color.magenta()))
     await msg.add_reaction("🎉")
     await asyncio.sleep(secs)
     msg = await ctx.channel.fetch_message(msg.id)
@@ -1208,13 +1577,13 @@ async def remind(ctx, duration: str, *, text: str):
 @bot.command()
 @commands.has_permissions(manage_messages=True)
 async def embed(ctx, title: str, *, description: str):
-    await ctx.send(embed=discord.Embed(title=title, description=description, color=discord.Color.blurple()))
+    await ctx.send(embed=ui_embed(title, description, discord.Color.blurple()))
     await ctx.message.delete()
 
 @bot.command()
 @commands.has_permissions(manage_messages=True)
 async def announce(ctx, channel: discord.TextChannel, *, message: str):
-    await channel.send(embed=discord.Embed(title="📢 Announcement", description=message, color=discord.Color.gold()))
+    await channel.send(embed=ui_embed("📢 Announcement", message, discord.Color.gold()))
     await ctx.send(f"✅ Sent to {channel.mention}!", delete_after=4)
 
 @bot.command()
@@ -1239,14 +1608,14 @@ async def ping(ctx):
 @bot.command(aliases=["av"])
 async def avatar(ctx, member: discord.Member = None):
     m = member or ctx.author
-    em = discord.Embed(title=f"{m.display_name}'s Avatar", color=m.color)
+    em = ui_embed(f"{m.display_name}'s Avatar", "", m.color)
     em.set_image(url=m.display_avatar.url)
     await ctx.send(embed=em)
 
 @bot.command()
 async def serverinfo(ctx):
     g = ctx.guild
-    em = discord.Embed(title=g.name, color=discord.Color.blurple())
+    em = ui_embed(g.name, "", discord.Color.blurple())
     if g.icon:
         em.set_thumbnail(url=g.icon.url)
     em.add_field(name="Owner", value=str(g.owner))
@@ -1257,7 +1626,7 @@ async def serverinfo(ctx):
 @bot.command()
 async def userinfo(ctx, member: discord.Member = None):
     m = member or ctx.author
-    em = discord.Embed(title=str(m), color=m.color)
+    em = ui_embed(str(m), "", m.color)
     em.set_thumbnail(url=m.display_avatar.url)
     em.add_field(name="ID", value=str(m.id))
     em.add_field(name="Joined", value=f"<t:{int(m.joined_at.timestamp())}:R>")
@@ -1265,90 +1634,41 @@ async def userinfo(ctx, member: discord.Member = None):
 
 @bot.command()
 async def roleinfo(ctx, role: discord.Role):
-    em = discord.Embed(title=f"Role: {role.name}", color=role.color)
+    em = ui_embed(f"Role: {role.name}", "", role.color)
     em.add_field(name="ID", value=str(role.id))
     em.add_field(name="Members", value=str(len(role.members)))
     await ctx.send(embed=em)
 
 # ==========================================
-# 10. ECONOMY & SUSPENSE CASINO (#casino ONLY)
+# 10. PREFIX COMMANDS (ECONOMY & CASINO)
 # ==========================================
 @bot.command(aliases=["bal"])
 async def balance(ctx, member: discord.Member = None):
-    m = member or ctx.author
-    ud = get_user_data(ctx.guild.id, m.id)
-    em = discord.Embed(title=f"💰 {m.display_name}'s Finances", color=discord.Color.green())
-    em.set_thumbnail(url=m.display_avatar.url)
-    owner = is_bot_owner(m)
-    wallet_display = "bal:infinite" if owner else f"${ud['balance']:,}"
-    net_display = "Infinite" if owner else f"${ud['balance'] + ud['bank']:,}"
-    em.add_field(name="💵 Wallet", value=f"**{wallet_display}**", inline=True)
-    em.add_field(name="🏦 Bank", value=f"**${ud['bank']:,}**", inline=True)
-    em.add_field(name="🎯 Bounty", value=f"**${ud['bounty']:,}**", inline=True)
-    em.set_footer(text=f"Net Worth: {net_display}")
-    await ctx.send(embed=em)
+    await ctx.send(embed=await run_balance(ctx.guild, member or ctx.author))
 
 @bot.command()
 async def daily(ctx):
-    ud = get_user_data(ctx.guild.id, ctx.author.id)
-    now = int(time.time())
-    if not is_bot_owner(ctx.author) and now - ud["last_daily"] < 86400:
-        rem = 86400 - (now - ud["last_daily"])
-        return await ctx.send(f"⏳ Come back in **{rem // 3600}h {(rem % 3600) // 60}m**!")
-    reward = random.randint(500, 1000)
-    new_bal = ud["balance"] + reward
-    update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal, last_daily=now)
-    wallet_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-    await ctx.send(embed=discord.Embed(title="💵 Daily Reward Claimed!", description=f"Collected **+${reward:,}**!\nNew Wallet: **{wallet_str}**", color=discord.Color.green()))
+    em, err = await run_daily(ctx.guild, ctx.author)
+    await ctx.send(err or "", embed=em)
 
 @bot.command()
 async def work(ctx):
-    ud = get_user_data(ctx.guild.id, ctx.author.id)
-    now = int(time.time())
-    if not is_bot_owner(ctx.author) and now - ud["last_work"] < 1800:
-        rem = 1800 - (now - ud["last_work"])
-        return await ctx.send(f"⏳ Work again in **{rem // 60}m {rem % 60}s**.")
-    earned = random.randint(150, 450)
-    update_user_data(ctx.guild.id, ctx.author.id, balance=ud["balance"] + earned, last_work=now)
-    await ctx.send(embed=discord.Embed(title="💼 Shift Complete", description=f"You earned **+${earned:,}**!", color=discord.Color.green()))
+    em, err = await run_work(ctx.guild, ctx.author)
+    await ctx.send(err or "", embed=em)
 
 @bot.command()
 async def crime(ctx):
-    ud = get_user_data(ctx.guild.id, ctx.author.id)
-    now = int(time.time())
-    if not is_bot_owner(ctx.author) and now - ud["last_crime"] < 3600:
-        rem = 3600 - (now - ud["last_crime"])
-        return await ctx.send(f"⏳ Lay low for **{rem // 60}m {rem % 60}s**.")
-    msg = await ctx.send(embed=discord.Embed(title="🕵️ Breaking into the Vault...", description="🔍 *Bypassing laser sensors...*", color=discord.Color.dark_grey()))
-    await asyncio.sleep(1.2)
-    await msg.edit(embed=discord.Embed(title="🕵️ Cracking the Safe...", description="🔐 *Listening for the final tumbler click...*", color=discord.Color.orange()))
-    await asyncio.sleep(1.3)
-
-    rig_mode = consume_rig(ctx.guild.id, ctx.author.id)
-    c.execute("SELECT quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND item_name = 'Lucky Coin'", (ctx.guild.id, ctx.author.id))
-    has_coin = (c.fetchone() or [0])[0] > 0
-    won = True if (rig_mode == "win" or is_bot_owner(ctx.author)) else (False if rig_mode == "lose" else (random.random() < (0.60 if has_coin else 0.45)))
-
-    if won:
-        loot = random.randint(400, 1200)
-        new_bal = ud["balance"] + loot
-        update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal, last_crime=now)
-        w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-        await msg.edit(embed=discord.Embed(title="💰 Heist Succeeded!", description=f"Escaped with **+${loot:,}**!\nNew Wallet: **{w_str}**", color=discord.Color.green()))
-    else:
-        fine = min(ud["balance"], random.randint(200, 500))
-        new_bal = max(0, ud["balance"] - fine)
-        update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal, last_crime=now)
-        await msg.edit(embed=discord.Embed(title="🚓 BUSTED!", description=f"Paid a **-${fine:,}** fine.\nNew Wallet: **${new_bal:,}**", color=discord.Color.red()))
+    msg = await ctx.send(embed=ui_embed("🕵️ Crime...", "⏳ *Preparing...*", discord.Color.dark_grey(), author=ctx.author))
+    err = await run_crime(ctx.guild, ctx.author, lambda e: msg.edit(embed=e))
+    if err:
+        await msg.edit(content=err, embed=None)
 
 @bot.command(aliases=["dep"])
 async def deposit(ctx, amount: str):
     ud = get_user_data(ctx.guild.id, ctx.author.id)
     amt = parse_bet(amount, ud["balance"])
-    if amt <= 0:
+    if amt <= 0 or (not is_bot_owner(ctx.author) and amt > ud["balance"]):
         return await ctx.send("❌ Invalid deposit amount.")
-    if not is_bot_owner(ctx.author) and amt > ud["balance"]:
-        return await ctx.send("❌ Insufficient funds.")
     new_bal = ud["balance"] if is_bot_owner(ctx.author) else max(0, ud["balance"] - amt)
     update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal, bank=ud["bank"] + amt)
     await ctx.send(f"🏦 Deposited **${amt:,}** into your bank.")
@@ -1378,216 +1698,54 @@ async def give(ctx, member: discord.Member, amount: int):
 
 @bot.command()
 async def slots(ctx, bet: str):
-    ud = get_user_data(ctx.guild.id, ctx.author.id)
-    amt = parse_bet(bet, ud["balance"])
-    if amt <= 0 or (not is_bot_owner(ctx.author) and amt > ud["balance"]):
-        return await ctx.send("❌ Invalid bet amount. Usage: `!slots <amount|all|half>` (Up to 100 Trillion)")
-
-    rig_mode = consume_rig(ctx.guild.id, ctx.author.id)
-    emojis = ["🍒", "🍋", "🍇", "🔔", "💎", "7️⃣"]
-    if rig_mode == "win" or is_bot_owner(ctx.author):
-        r = ["7️⃣", "7️⃣", "7️⃣"]
-    elif rig_mode == "lose":
-        r = ["🍒", "🍋", "🍇"]
-    else:
-        r = [random.choice(emojis) for _ in range(3)]
-
-    def slot_embed(disp, status, color=discord.Color.gold()):
-        em = discord.Embed(title="🎰 HIGH-ROLLER SLOTS", color=color)
-        em.add_field(name="━━━━━━ REELS ━━━━━━", value=f"## ➔  | {disp[0]} | {disp[1]} | {disp[2]} |  ⬅️", inline=False)
-        em.add_field(name="Status", value=status, inline=False)
-        em.set_footer(text=f"Player: {ctx.author.display_name} • Bet: ${amt:,}")
-        return em
-
-    msg = await ctx.send(embed=slot_embed(["❓", "❓", "❓"], "🔄 **Spinning all reels...**", discord.Color.blurple()))
-    await asyncio.sleep(1.0)
-    await msg.edit(embed=slot_embed([r[0], "❓", "❓"], "🔒 **Reel 1 locked! Two left...**", discord.Color.blurple()))
-    await asyncio.sleep(1.0)
-    await msg.edit(embed=slot_embed([r[0], r[1], "❓"], "🔥 **Reel 2 locked! Holding breath for Reel 3...**", discord.Color.orange()))
-    await asyncio.sleep(1.2)
-
-    if r[0] == r[1] == r[2]:
-        mult = 10 if r[0] == "7️⃣" else 5
-        win = amt * mult
-        new_bal = ud["balance"] + win
-        update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal)
-        w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-        await msg.edit(embed=slot_embed(r, f"🎉 **MEGA JACKPOT ({mult}x)! You won +${win:,}!**\nNew Wallet: **{w_str}**", discord.Color.gold()))
-    elif r[0] == r[1] or r[1] == r[2] or r[0] == r[2]:
-        profit = int(amt * 1.5) - amt
-        new_bal = ud["balance"] + profit
-        update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal)
-        w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-        await msg.edit(embed=slot_embed(r, f"✨ **DOUBLE MATCH! You won +${profit:,}!**\nNew Wallet: **{w_str}**", discord.Color.green()))
-    else:
-        new_bal = max(0, ud["balance"] - amt)
-        update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal)
-        w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-        await msg.edit(embed=slot_embed(r, f"💀 **NO MATCH! You lost -${amt:,}.**\nNew Wallet: **{w_str}**", discord.Color.red()))
+    msg = await ctx.send(embed=ui_embed("🎰 SLOTS", "⏳ *Warming up machine...*", discord.Color.blurple(), author=ctx.author))
+    err = await run_slots(ctx.guild, ctx.author, bet, lambda e: msg.edit(embed=e))
+    if err:
+        await msg.edit(content=err, embed=None)
 
 @bot.command(aliases=["cf"])
 async def coinflip(ctx, bet: str, side: str = "heads"):
-    ud = get_user_data(ctx.guild.id, ctx.author.id)
-    amt = parse_bet(bet, ud["balance"])
-    side = side.lower()
-    if side not in ("heads", "tails", "h", "t"):
-        return await ctx.send("Choose `heads` or `tails`! Example: `!cf 200 heads`")
-    if amt <= 0 or (not is_bot_owner(ctx.author) and amt > ud["balance"]):
-        return await ctx.send("❌ Invalid bet amount. Example: `!cf 200 heads`")
-    choice = "heads" if side in ("heads", "h") else "tails"
-    other = "tails" if choice == "heads" else "heads"
-
-    msg = await ctx.send(embed=discord.Embed(
-        title="🪙 High-Stakes Coin Flip",
-        description=f"Wager: **${amt:,}** on **{choice.upper()}**\n\n🔄 *Flipping the heavy gold coin high into the air...*",
-        color=discord.Color.blurple()
-    ))
-    await asyncio.sleep(1.1)
-    await msg.edit(embed=discord.Embed(
-        title="🪙 High-Stakes Coin Flip",
-        description=f"Wager: **${amt:,}** on **{choice.upper()}**\n\n💫 *Spinning rapidly at peak height...*",
-        color=discord.Color.gold()
-    ))
-    await asyncio.sleep(1.1)
-    await msg.edit(embed=discord.Embed(
-        title="🪙 High-Stakes Coin Flip",
-        description=f"Wager: **${amt:,}** on **{choice.upper()}**\n\n🔥 *Slapping down onto the felt table...*",
-        color=discord.Color.orange()
-    ))
-    await asyncio.sleep(1.2)
-
-    rig_mode = consume_rig(ctx.guild.id, ctx.author.id)
-    result = choice if (rig_mode == "win" or is_bot_owner(ctx.author)) else (other if rig_mode == "lose" else random.choice(["heads", "tails"]))
-
-    if choice == result:
-        new_bal = ud["balance"] + amt
-        update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal)
-        w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-        em3 = discord.Embed(title=f"🎉 IT LANDED ON {result.upper()}!", description=f"You called **{choice.upper()}** and won **+${amt:,}**!\nNew Wallet: **{w_str}**", color=discord.Color.green())
-    else:
-        new_bal = max(0, ud["balance"] - amt)
-        update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal)
-        w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-        em3 = discord.Embed(title=f"💀 IT LANDED ON {result.upper()}!", description=f"You called **{choice.upper()}** and lost **-${amt:,}**.\nNew Wallet: **{w_str}**", color=discord.Color.red())
-    await msg.edit(embed=em3)
+    msg = await ctx.send(embed=ui_embed("🪙 COIN FLIP", "⏳ *Ready to toss...*", discord.Color.blurple(), author=ctx.author))
+    err = await run_coinflip(ctx.guild, ctx.author, bet, side, lambda e: msg.edit(embed=e))
+    if err:
+        await msg.edit(content=err, embed=None)
 
 @bot.command()
 async def roulette(ctx, bet: str, color: str):
-    ud = get_user_data(ctx.guild.id, ctx.author.id)
-    amt = parse_bet(bet, ud["balance"])
-    color = color.lower()
-    if color not in ("red", "black", "green", "r", "b", "g"):
-        return await ctx.send("Choose `red`, `black`, or `green`! Example: `!roulette 200 red`")
-    if amt <= 0 or (not is_bot_owner(ctx.author) and amt > ud["balance"]):
-        return await ctx.send("❌ Invalid bet amount.")
-
-    color_map = {"r": "red", "red": "red", "b": "black", "black": "black", "g": "green", "green": "green"}
-    chosen = color_map[color]
-
-    msg = await ctx.send(embed=discord.Embed(
-        title="🎡 Casino Roulette",
-        description=f"Betting **${amt:,}** on **{chosen.upper()}**\n\n🔄 `🔴 ➔ ⚫ ➔ 🔴 ➔ ⚫ ➔ 🟢` *Croupier spins the wheel fast...*",
-        color=discord.Color.blurple()
-    ))
-    await asyncio.sleep(1.1)
-    await msg.edit(embed=discord.Embed(
-        title="🎡 Casino Roulette",
-        description=f"Betting **${amt:,}** on **{chosen.upper()}**\n\n💫 `⚫ ➔ 🔴 ➔ 🟢 ➔ ⚫ ➔ 🔴` *Ivory ball bouncing wildly across the rim...*",
-        color=discord.Color.gold()
-    ))
-    await asyncio.sleep(1.2)
-    await msg.edit(embed=discord.Embed(
-        title="🎡 Casino Roulette",
-        description=f"Betting **${amt:,}** on **{chosen.upper()}**\n\n🔥 `🔴 ➔ ⚫ ➔ 🟢` *Ball losing momentum... dropping into the final pocket...*",
-        color=discord.Color.orange()
-    ))
-    await asyncio.sleep(1.3)
-
-    rig_mode = consume_rig(ctx.guild.id, ctx.author.id)
-    if rig_mode == "win" or is_bot_owner(ctx.author):
-        roll = chosen
-    elif rig_mode == "lose":
-        roll = "black" if chosen != "black" else "red"
-    else:
-        roll = random.choices(["red", "black", "green"], weights=[48, 48, 4])[0]
-
-    ball_icon = "🔴" if roll == "red" else ("⚫" if roll == "black" else "🟢")
-    if chosen == roll:
-        mult = 14 if roll == "green" else 2
-        profit = (amt * mult) - amt
-        new_bal = ud["balance"] + profit
-        update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal)
-        w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-        em3 = discord.Embed(title=f"🎉 {ball_icon} LANDED ON {roll.upper()}!", description=f"Multiplier: **{mult}x** — You won **+${profit:,}**!\nNew Wallet: **{w_str}**", color=discord.Color.green())
-    else:
-        new_bal = max(0, ud["balance"] - amt)
-        update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal)
-        w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-        em3 = discord.Embed(title=f"💀 {ball_icon} LANDED ON {roll.upper()}!", description=f"You lost **-${amt:,}**.\nNew Wallet: **{w_str}**", color=discord.Color.red())
-    await msg.edit(embed=em3)
+    msg = await ctx.send(embed=ui_embed("🎡 ROULETTE", "⏳ *Placing chips...*", discord.Color.blurple(), author=ctx.author))
+    err = await run_roulette(ctx.guild, ctx.author, bet, color, lambda e: msg.edit(embed=e))
+    if err:
+        await msg.edit(content=err, embed=None)
 
 @bot.command(aliases=["bj"])
 async def blackjack(ctx, bet: str):
     ud = get_user_data(ctx.guild.id, ctx.author.id)
     amt = parse_bet(bet, ud["balance"])
     if amt <= 0 or (not is_bot_owner(ctx.author) and amt > ud["balance"]):
-        return await ctx.send("❌ Invalid bet amount. Example: `!bj 200`")
-
-    deal_msg = await ctx.send(embed=discord.Embed(title="🃏 High-Stakes Blackjack", description=f"Wager: **${amt:,}**\n\n🔄 *Shuffling the 6-deck shoe...*", color=discord.Color.blurple()))
+        return await ctx.send("❌ Invalid bet amount.")
+    deal_msg = await ctx.send(embed=ui_embed("🃏 High-Stakes Blackjack", f"**Wager:** `${amt:,}`\n\n🔄 *Shuffling shoe...*", discord.Color.blurple(), author=ctx.author))
     await asyncio.sleep(1.0)
-    await deal_msg.edit(embed=discord.Embed(title="🃏 High-Stakes Blackjack", description=f"Wager: **${amt:,}**\n\n🎴 *Dealing face-up cards and dealer hole card...*", color=discord.Color.gold()))
+    await deal_msg.edit(embed=ui_embed("🃏 High-Stakes Blackjack", f"**Wager:** `${amt:,}`\n\n🎴 *Dealing cards...*", discord.Color.gold(), author=ctx.author))
     await asyncio.sleep(1.0)
 
     rig_mode = consume_rig(ctx.guild.id, ctx.author.id)
     if is_bot_owner(ctx.author):
         rig_mode = "win"
-    view = BlackjackView(ctx, amt, rig_mode=rig_mode)
+    view = BlackjackView(ctx.guild, ctx.author, ctx.channel, amt, rig_mode=rig_mode)
     if view.hand_score(view.player) == 21:
         payout = int(amt * 1.5)
         new_bal = ud["balance"] + payout
         update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal)
-        w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal + payout:,}"
-        return await deal_msg.edit(embed=view.build_embed(f"🃏 **NATURAL BLACKJACK! (21)**\nInstant payout: **+${payout:,}**!\nNew Wallet: **{w_str}**", discord.Color.gold(), reveal_dealer=True))
-
-    await deal_msg.edit(embed=view.build_embed("Click **Hit**, **Stand**, or **Double Down** below!", discord.Color.blurple(), reveal_dealer=False), view=view)
+        return await deal_msg.edit(embed=view.build_embed(f"🃏 **NATURAL BLACKJACK (21)!** Won **+${payout:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, ctx.author)}`", discord.Color.gold(), reveal_dealer=True))
+    await deal_msg.edit(embed=view.build_embed("Choose **Hit**, **Stand**, or **Double Down**!", discord.Color.blurple(), reveal_dealer=False), view=view)
     view.message = deal_msg
 
 @bot.command()
 async def rob(ctx, target: discord.Member):
-    if target.id == ctx.author.id:
-        return await ctx.send("You can't rob yourself.")
-    
-    robber = get_user_data(ctx.guild.id, ctx.author.id)
-    now = int(time.time())
-    if not is_bot_owner(ctx.author) and now - robber["last_rob"] < 600:
-        rem = 600 - (now - robber["last_rob"])
-        return await ctx.send(f"⏳ You must wait **{rem // 60}m {rem % 60}s** before attempting another robbery!")
-
-    victim = get_user_data(ctx.guild.id, target.id)
-    msg = await ctx.send(embed=discord.Embed(title="🦹 Sneaking up on target...", description=f"👣 *Creeping silently behind **{target.display_name}**...*", color=discord.Color.dark_grey()))
-    await asyncio.sleep(1.2)
-    await msg.edit(embed=discord.Embed(title="🦹 Pickpocketing...", description=f"✋ *Slipping hand into **{target.display_name}**'s pocket...*", color=discord.Color.orange()))
-    await asyncio.sleep(1.3)
-
-    rig_mode = consume_rig(ctx.guild.id, ctx.author.id)
-    
-    # 0.01% chance to rob KRATOS THE OWNER unless robber is also owner
-    is_target_kratos = any(role.name.lower().strip() == "kratos the owner" for role in target.roles)
-    if is_target_kratos and not is_bot_owner(ctx.author):
-        won = random.random() < 0.0001
-    else:
-        won = True if (rig_mode == "win" or is_bot_owner(ctx.author)) else (False if rig_mode == "lose" else (random.random() < 0.45))
-
-    if won or is_bot_owner(ctx.author):
-        stolen = random.randint(50, max(50, int(victim["balance"] * 0.4))) if victim["balance"] >= 200 else 1000
-        bounty_payout = victim["bounty"]
-        update_user_data(ctx.guild.id, ctx.author.id, balance=robber["balance"] + stolen + bounty_payout, last_rob=now)
-        update_user_data(ctx.guild.id, target.id, balance=max(0, victim["balance"] - stolen), bounty=0)
-        await msg.edit(embed=discord.Embed(title="🦹 ROBBERY SUCCESSFUL!", description=f"You stole **${stolen:,}** from **{target.display_name}**!", color=discord.Color.green()))
-    else:
-        fine = min(robber["balance"], 250)
-        update_user_data(ctx.guild.id, ctx.author.id, balance=max(0, robber["balance"] - fine), last_rob=now)
-        await msg.edit(embed=discord.Embed(title="🚓 CAUGHT RED-HANDED!", description=f"Paid a **-${fine:,}** fine!", color=discord.Color.red()))
+    msg = await ctx.send(embed=ui_embed("🦹 ROBBERY", "⏳ *Scanning target...*", discord.Color.dark_grey(), author=ctx.author))
+    err = await run_rob(ctx.guild, ctx.author, target, lambda e: msg.edit(embed=e))
+    if err:
+        await msg.edit(content=err, embed=None)
 
 @bot.command()
 async def bounty(ctx, target: discord.Member, amount: int):
@@ -1602,10 +1760,9 @@ async def bounty(ctx, target: discord.Member, amount: int):
 
 @bot.command()
 async def shop(ctx):
-    em = discord.Embed(title="🛒 Server Shop", color=discord.Color.gold())
+    em = ui_embed("🛒 Server Shop", "Buy items with `/buy <item>` or `!buy <item>`.", discord.Color.gold())
     for name, info in SHOP_ITEMS.items():
-        em.add_field(name=f"{name} — ${info['price']:,}", value=info["desc"], inline=False)
-    em.set_footer(text="Buy an item with !buy <item name>")
+        em.add_field(name=f"{info['icon']} {name} — `${info['price']:,}`", value=info["desc"], inline=False)
     await ctx.send(embed=em)
 
 @bot.command()
@@ -1629,102 +1786,177 @@ async def inventory(ctx):
     rows = c.fetchall()
     if not rows:
         return await ctx.send("🎒 Your inventory is empty.")
-    await ctx.send(embed=discord.Embed(title=f"🎒 {ctx.author.display_name}'s Inventory", description="\n".join([f"• **{r[0]}** x{r[1]}" for r in rows]), color=discord.Color.blurple()))
+    await ctx.send(embed=ui_embed(f"🎒 {ctx.author.display_name}'s Inventory", "\n".join([f"• **{r[0]}** `x{r[1]}`" for r in rows]), discord.Color.blurple(), author=ctx.author))
 
 @bot.command()
 async def openbox(ctx):
-    c.execute("SELECT quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND item_name = 'Mystery Box'", (ctx.guild.id, ctx.author.id))
-    row = c.fetchone()
-    if not row or row[0] <= 0:
-        return await ctx.send("📦 You don't have any Mystery Boxes! Buy one from `!shop`.")
-    c.execute("UPDATE inventory SET quantity = quantity - 1 WHERE guild_id = ? AND user_id = ? AND item_name = 'Mystery Box'", (ctx.guild.id, ctx.author.id))
-    conn.commit()
-
-    msg = await ctx.send(embed=discord.Embed(title="📦 Opening Mystery Box...", description="🔄 *Shaking the box... something heavy rattles inside...*", color=discord.Color.blurple()))
-    await asyncio.sleep(1.1)
-    await msg.edit(embed=discord.Embed(title="✨ Breaking the Seal...", description="💫 *Golden light glowing through the cracks...*", color=discord.Color.orange()))
-    await asyncio.sleep(1.2)
-
-    rig_mode = consume_rig(ctx.guild.id, ctx.author.id)
-    prize = 50000 if (rig_mode == "win" or is_bot_owner(ctx.author)) else (100 if rig_mode == "lose" else random.randint(500, 4000))
-    ud = get_user_data(ctx.guild.id, ctx.author.id)
-    new_bal = ud["balance"] + prize
-    update_user_data(ctx.guild.id, ctx.author.id, balance=new_bal)
-    w_str = "bal:infinite" if is_bot_owner(ctx.author) else f"${new_bal:,}"
-    await msg.edit(embed=discord.Embed(title="🎁 MYSTERY BOX OPENED!", description=f"You found **+${prize:,}** inside!\nNew Wallet: **{w_str}**", color=discord.Color.gold()))
+    msg = await ctx.send(embed=ui_embed("📦 MYSTERY BOX", "⏳ *Checking inventory...*", discord.Color.blurple(), author=ctx.author))
+    err = await run_openbox(ctx.guild, ctx.author, lambda e: msg.edit(embed=e))
+    if err:
+        await msg.edit(content=err, embed=None)
 
 @bot.command(aliases=["lb"])
 async def leaderboard(ctx):
     c.execute("SELECT user_id, (balance + bank) as net FROM users WHERE guild_id = ? ORDER BY net DESC LIMIT 10", (ctx.guild.id,))
     rows = c.fetchall()
-    desc = "\n".join([f"**#{i+1}** <@{r[0]}> — **${r[1]:,}**" for i, r in enumerate(rows)])
-    await ctx.send(embed=discord.Embed(title="🏆 Richest Players", description=desc or "No data yet.", color=discord.Color.gold()))
+    desc = "\n".join([f"**#{i+1}** <@{r[0]}> — `${r[1]:,}`" for i, r in enumerate(rows)])
+    await ctx.send(embed=ui_embed("🏆 Richest Players", desc or "No data yet.", discord.Color.gold()))
 
 @bot.command(aliases=["level"])
 async def rank(ctx, member: discord.Member = None):
     m = member or ctx.author
     ud = get_user_data(ctx.guild.id, m.id)
-    await ctx.send(f"📊 **{m.display_name}** is **Level {ud['level']}** ({ud['xp']}/{ud['level']*150} XP)")
+    await ctx.send(f"📊 **{m.display_name}** is **Level {ud['level']}** (`{ud['xp']}/{ud['level']*150} XP`)")
 
-# ==========================================
-# 11. HELP COMMAND (Role-Based UI)
-# ==========================================
 @bot.command()
 async def help(ctx):
-    if is_bot_owner(ctx.author):
-        em = discord.Embed(
-            title="👑 Owner & Admin Command Directory",
-            description="Full server control, owner cheats, moderation, and casino commands.",
-            color=discord.Color.gold()
-        )
-        em.add_field(
-            name="⚡ Owner Commands (KRATOS & JANE ONLY)",
-            value="`!infmoney [@user] [amount]`, `!rig <win|always|lose|off> [@user]`",
-            inline=False
-        )
-        em.add_field(
-            name="🚨 Lockdown & Moderation",
-            value="`!lockdown`, `!unlockdown`, `!lockdownignore`, `!kick`, `!ban`, `!tempban`, `!unban`, `!mute`, `!unmute`, `!warn`, `!warnings`, `!clearwarns`, `!note`, `!notes`, `!purge`, `!autopurge`, `!slowmode`, `!lock`, `!unlock`, `!nuke`, `!nick`, `!role`, `!massrole`, `!vcmove`, `!automod`, `!badword`",
-            inline=False
-        )
-        em.add_field(
-            name="⚙️ Utilities, Panels & Automation",
-            value="`!setup`, `!trigger`, `!addrolebutton`, `!rolepanel`, `!reactionrole`, `!tag`, `!sticky`, `!snipe`, `!editsnipe`, `!poll`, `!giveaway`, `!remind`, `!embed`, `!announce`, `!schedule`, `!afk`, `!ping`, `!avatar`, `!serverinfo`, `!userinfo`, `!roleinfo`",
-            inline=False
-        )
-        em.add_field(
-            name="🎰 Economy & Casino (#casino only)",
-            value="`!balance`, `!daily`, `!work`, `!crime`, `!deposit`, `!withdraw`, `!give`, `!slots`, `!coinflip`, `!roulette`, `!blackjack`, `!rob`, `!bounty`, `!shop`, `!buy`, `!inventory`, `!openbox`, `!leaderboard`, `!rank`, `!reseteconomy [@user]`",
-            inline=False
-        )
-        em.set_footer(text="Visible only to KRATOS THE OWNER & JANE THE OWNER")
-    else:
-        em = discord.Embed(
-            title="🎰 Casino & Player Commands",
-            description="Use all economy and gambling commands inside **#casino**!",
-            color=discord.Color.blurple()
-        )
-        em.add_field(
-            name="💵 Money & Banking",
-            value="`!balance` (`!bal`), `!daily`, `!work`, `!crime`, `!deposit` (`!dep`), `!withdraw` (`!with`), `!give` (`!pay`)",
-            inline=False
-        )
-        em.add_field(
-            name="🎲 Casino Games",
-            value="`!slots <bet>`, `!coinflip <bet> <heads|tails>`, `!roulette <bet> <red|black|green>`, `!blackjack <bet>`",
-            inline=False
-        )
-        em.add_field(
-            name="🛒 Shop, PvP & Progression",
-            value="`!shop`, `!buy <item>`, `!inventory` (`!inv`), `!openbox`, `!rob @user`, `!bounty @user <amount>`, `!leaderboard` (`!lb`), `!rank`",
-            inline=False
-        )
-        em.add_field(
-            name="🛠️ General Utilities",
-            value="`!afk`, `!remind`, `!poll`, `!tag`, `!snipe`, `!editsnipe`, `!avatar`, `!userinfo`, `!serverinfo`, `!ping`",
-            inline=False
-        )
-    await ctx.send(embed=em)
+    view = HelpMenuView(ctx.author)
+    await ctx.send(embed=view.build_embed(), view=view)
+
+# ==========================================
+# 11. SLASH COMMANDS (/...)
+# ==========================================
+async def _slash_casino_guard(interaction: discord.Interaction) -> bool:
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Server only.", ephemeral=True)
+        return False
+    ok, msg = check_casino_text(interaction.guild, interaction.channel)
+    if not ok:
+        await interaction.response.send_message(msg, ephemeral=True)
+        return False
+    return True
+
+@bot.tree.command(name="help", description="Open the interactive command menu")
+async def slash_help(interaction: discord.Interaction):
+    view = HelpMenuView(interaction.user)
+    await interaction.response.send_message(embed=view.build_embed(), view=view)
+
+@bot.tree.command(name="balance", description="Check wallet, bank, and bounty")
+@app_commands.describe(member="Member to check (defaults to you)")
+async def slash_balance(interaction: discord.Interaction, member: discord.Member = None):
+    if not await _slash_casino_guard(interaction):
+        return
+    await interaction.response.send_message(embed=await run_balance(interaction.guild, member or interaction.user))
+
+@bot.tree.command(name="daily", description="Claim your 24-hour daily reward")
+async def slash_daily(interaction: discord.Interaction):
+    if not await _slash_casino_guard(interaction):
+        return
+    em, err = await run_daily(interaction.guild, interaction.user)
+    if err:
+        return await interaction.response.send_message(err, ephemeral=True)
+    await interaction.response.send_message(embed=em)
+
+@bot.tree.command(name="work", description="Work a shift for cash")
+async def slash_work(interaction: discord.Interaction):
+    if not await _slash_casino_guard(interaction):
+        return
+    em, err = await run_work(interaction.guild, interaction.user)
+    if err:
+        return await interaction.response.send_message(err, ephemeral=True)
+    await interaction.response.send_message(embed=em)
+
+@bot.tree.command(name="crime", description="Attempt a high-risk heist")
+async def slash_crime(interaction: discord.Interaction):
+    if not await _slash_casino_guard(interaction):
+        return
+    await interaction.response.send_message(embed=ui_embed("🕵️ Crime...", "⏳ *Preparing...*", discord.Color.dark_grey(), author=interaction.user))
+    err = await run_crime(interaction.guild, interaction.user, lambda e: interaction.edit_original_response(embed=e))
+    if err:
+        await interaction.edit_original_response(content=err, embed=None)
+
+@bot.tree.command(name="slots", description="Spin the high-roller slots")
+@app_commands.describe(bet="Amount (e.g. 500, 10k, 2m, half, all)")
+async def slash_slots(interaction: discord.Interaction, bet: str):
+    if not await _slash_casino_guard(interaction):
+        return
+    await interaction.response.send_message(embed=ui_embed("🎰 SLOTS", "⏳ *Warming up machine...*", discord.Color.blurple(), author=interaction.user))
+    err = await run_slots(interaction.guild, interaction.user, bet, lambda e: interaction.edit_original_response(embed=e))
+    if err:
+        await interaction.edit_original_response(content=err, embed=None)
+
+@bot.tree.command(name="cf", description="Flip a coin with suspense")
+@app_commands.describe(bet="Amount to wager", side="heads or tails")
+@app_commands.choices(side=[
+    app_commands.Choice(name="Heads", value="heads"),
+    app_commands.Choice(name="Tails", value="tails"),
+])
+async def slash_cf(interaction: discord.Interaction, bet: str, side: app_commands.Choice[str]):
+    if not await _slash_casino_guard(interaction):
+        return
+    await interaction.response.send_message(embed=ui_embed("🪙 COIN FLIP", "⏳ *Ready to toss...*", discord.Color.blurple(), author=interaction.user))
+    err = await run_coinflip(interaction.guild, interaction.user, bet, side.value, lambda e: interaction.edit_original_response(embed=e))
+    if err:
+        await interaction.edit_original_response(content=err, embed=None)
+
+@bot.tree.command(name="roulette", description="Bet on red, black, or green")
+@app_commands.describe(bet="Amount to wager", color="red, black, or green")
+@app_commands.choices(color=[
+    app_commands.Choice(name="Red (2x)", value="red"),
+    app_commands.Choice(name="Black (2x)", value="black"),
+    app_commands.Choice(name="Green (14x)", value="green"),
+])
+async def slash_roulette(interaction: discord.Interaction, bet: str, color: app_commands.Choice[str]):
+    if not await _slash_casino_guard(interaction):
+        return
+    await interaction.response.send_message(embed=ui_embed("🎡 ROULETTE", "⏳ *Placing chips...*", discord.Color.blurple(), author=interaction.user))
+    err = await run_roulette(interaction.guild, interaction.user, bet, color.value, lambda e: interaction.edit_original_response(embed=e))
+    if err:
+        await interaction.edit_original_response(content=err, embed=None)
+
+@bot.tree.command(name="bj", description="Play a hand of Blackjack")
+@app_commands.describe(bet="Amount to wager")
+async def slash_bj(interaction: discord.Interaction, bet: str):
+    if not await _slash_casino_guard(interaction):
+        return
+    ud = get_user_data(interaction.guild.id, interaction.user.id)
+    amt = parse_bet(bet, ud["balance"])
+    if amt <= 0 or (not is_bot_owner(interaction.user) and amt > ud["balance"]):
+        return await interaction.response.send_message("❌ Invalid bet amount.", ephemeral=True)
+
+    await interaction.response.send_message(embed=ui_embed("🃏 High-Stakes Blackjack", f"**Wager:** `${amt:,}`\n\n🔄 *Shuffling shoe...*", discord.Color.blurple(), author=interaction.user))
+    await asyncio.sleep(1.0)
+    await interaction.edit_original_response(embed=ui_embed("🃏 High-Stakes Blackjack", f"**Wager:** `${amt:,}`\n\n🎴 *Dealing cards...*", discord.Color.gold(), author=interaction.user))
+    await asyncio.sleep(1.0)
+
+    rig_mode = consume_rig(interaction.guild.id, interaction.user.id)
+    if is_bot_owner(interaction.user):
+        rig_mode = "win"
+    view = BlackjackView(interaction.guild, interaction.user, interaction.channel, amt, rig_mode=rig_mode)
+    if view.hand_score(view.player) == 21:
+        payout = int(amt * 1.5)
+        new_bal = ud["balance"] + payout
+        update_user_data(interaction.guild.id, interaction.user.id, balance=new_bal)
+        return await interaction.edit_original_response(embed=view.build_embed(f"🃏 **NATURAL BLACKJACK (21)!** Won **+${payout:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, interaction.user)}`", discord.Color.gold(), reveal_dealer=True))
+    await interaction.edit_original_response(embed=view.build_embed("Choose **Hit**, **Stand**, or **Double Down**!", discord.Color.blurple(), reveal_dealer=False), view=view)
+    view.message = await interaction.original_response()
+
+@bot.tree.command(name="rob", description="Rob another player (10-minute cooldown)")
+@app_commands.describe(target="Member to rob")
+async def slash_rob(interaction: discord.Interaction, target: discord.Member):
+    if not await _slash_casino_guard(interaction):
+        return
+    await interaction.response.send_message(embed=ui_embed("🦹 ROBBERY", "⏳ *Scanning target...*", discord.Color.dark_grey(), author=interaction.user))
+    err = await run_rob(interaction.guild, interaction.user, target, lambda e: interaction.edit_original_response(embed=e))
+    if err:
+        await interaction.edit_original_response(content=err, embed=None)
+
+@bot.tree.command(name="openbox", description="Open a Mystery Box from your inventory")
+async def slash_openbox(interaction: discord.Interaction):
+    if not await _slash_casino_guard(interaction):
+        return
+    await interaction.response.send_message(embed=ui_embed("📦 MYSTERY BOX", "⏳ *Checking inventory...*", discord.Color.blurple(), author=interaction.user))
+    err = await run_openbox(interaction.guild, interaction.user, lambda e: interaction.edit_original_response(embed=e))
+    if err:
+        await interaction.edit_original_response(content=err, embed=None)
+
+@bot.tree.command(name="reseteconomy", description="Reset economy for one member or the whole server (Admin)")
+@app_commands.describe(member="Specific member to reset (leave empty to reset everyone)")
+@app_commands.default_permissions(administrator=True)
+async def slash_reseteconomy(interaction: discord.Interaction, member: discord.Member = None):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("🚫 Administrator permission required.", ephemeral=True)
+    await interaction.response.send_message(embed=run_reseteconomy(interaction.guild, member))
 
 # ==========================================
 # 12. START BOT
