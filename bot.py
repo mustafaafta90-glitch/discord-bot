@@ -551,7 +551,14 @@ class BlackjackView(discord.ui.View):
 async def run_balance(guild: discord.Guild, target: discord.Member):
     ud = get_user_data(guild.id, target.id)
     owner = is_bot_owner(target)
-    em = ui_embed(f"💰 {target.display_name}'s Finances", "", discord.Color.green(), f"Net Worth: {'Infinite' if owner else f'${ud[\"balance\"] + ud[\"bank\"]:,}'}", target)
+    net_worth = "Infinite" if owner else f"${ud['balance'] + ud['bank']:,}"
+    em = ui_embed(
+        f"💰 {target.display_name}'s Finances",
+        "",
+        discord.Color.green(),
+        f"Net Worth: {net_worth}",
+        target,
+    )
     em.set_thumbnail(url=target.display_avatar.url)
     em.add_field(name="💵 Wallet", value=f"`{fmt_money(ud['balance'], target)}`", inline=True)
     em.add_field(name="🏦 Bank", value=f"`${ud['bank']:,}`", inline=True)
