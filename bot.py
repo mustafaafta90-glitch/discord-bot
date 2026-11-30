@@ -174,7 +174,7 @@ SHOP_ITEMS = {
     "Padlock": {"price": 1000, "icon": "🔒", "desc": "Protects your wallet against robbery attempts."},
     "Lucky Coin": {"price": 2500, "icon": "🍀", "desc": "Boosts crime success odds to 60%."},
     "Bank Expansion": {"price": 3000, "icon": "🏦", "desc": "High-roller vault badge."},
-    "Mystery Box": {"price": 1500, "icon": "📦", "icon_url": None, "desc": "Open with `/openbox` or `!openbox` for suspense cash."}
+    "Mystery Box": {"price": 1500, "icon": "📦", "desc": "Open with `/openbox` or `!openbox` for suspense cash."}
 }
 
 def is_bot_owner(member: discord.Member) -> bool:
@@ -196,10 +196,7 @@ def ui_embed(title: str, description: str = "", color=discord.Color.blurple(), f
     em = discord.Embed(title=title, description=description, color=color, timestamp=datetime.datetime.now(datetime.timezone.utc))
     if author:
         em.set_author(name=author.display_name, icon_url=author.display_avatar.url)
-    if footer:
-        em.set_footer(text=footer)
-    else:
-        em.set_footer(text="PCB Casino & Server Suite • / or ! commands")
+    em.set_footer(text=footer or "PCB Casino & Server Suite • / or ! commands")
     return em
 
 def consume_rig(guild_id: int, user_id: int):
@@ -258,11 +255,14 @@ def check_casino_text(guild: discord.Guild, channel: discord.abc.GuildChannel):
     return True, None
 
 async def send_modlog(guild: discord.Guild, title: str, description: str, color=discord.Color.blurple()):
+    if not guild:
+        return
     ch_id = get_config(guild.id).get("modlog_channel")
     if ch_id:
         ch = guild.get_channel(ch_id)
         if ch:
             embed = discord.Embed(title=title, description=description, color=color, timestamp=datetime.datetime.now(datetime.timezone.utc))
+            embed.set_footer(text=f"Server: {guild.name}")
             try:
                 await ch.send(embed=embed)
             except discord.Forbidden:
@@ -359,7 +359,7 @@ class HelpMenuView(discord.ui.View):
         else:
             em = ui_embed(
                 "🛡️ Moderation & Admin Controls",
-                "Server protection, lockdown, and economy administration.",
+                "Server protection, lockdown, logging, and economy administration.",
                 discord.Color.red(),
                 "Page 3/3 • Staff & Owner",
                 self.user
@@ -371,7 +371,7 @@ class HelpMenuView(discord.ui.View):
             )
             em.add_field(
                 name="⚙️ Channels, Roles & Economy Admin",
-                value="`/reseteconomy [@user]` • `!setup` • `!automod` • `!badword`\n`!trigger` • `!addrolebutton` • `!rolepanel` • `!reactionrole` • `!sticky`",
+                value="`/reseteconomy [@user]` • `!setup modlog #ch` • `!setup` • `!automod` • `!badword`\n`!trigger` • `!addrolebutton` • `!rolepanel` • `!reactionrole` • `!sticky`",
                 inline=False
             )
             if is_bot_owner(self.user):
@@ -643,6 +643,8 @@ async def run_slots(guild: discord.Guild, member: discord.Member, bet_str: str, 
         new_bal = ud["balance"] + win
         update_user_data(guild.id, member.id, balance=new_bal)
         await edit_fn(slot_em(r, f"🎉 **MEGA JACKPOT ({mult}x)!** Won **+${win:,}**!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.gold()))
+        if win >= 100_000:
+            await send_modlog(guild, "🎰 Big Slots Win", f"**Player:** {member.mention}\n**Payout:** +${win:,} ({mult}x)", discord.Color.gold())
     elif r[0] == r[1] or r[1] == r[2] or r[0] == r[2]:
         profit = int(amt * 1.5) - amt
         new_bal = ud["balance"] + profit
@@ -756,6 +758,7 @@ async def run_rob(guild: discord.Guild, robber_member: discord.Member, target: d
         update_user_data(guild.id, target.id, balance=max(0, victim["balance"] - stolen), bounty=0)
         extra = f"\n🎯 Claimed **+${bounty_payout:,}** bounty!" if bounty_payout > 0 else ""
         await edit_fn(ui_embed("🦹 ROBBERY SUCCESSFUL!", f"Stole **${stolen:,}** from **{target.display_name}**!{extra}\n💵 **New Wallet:** `{fmt_money(new_robber_bal, robber_member)}`", discord.Color.green(), author=robber_member))
+        await send_modlog(guild, "🦹 Robbery Log", f"**Robber:** {robber_member.mention}\n**Victim:** {target.mention}\n**Stolen:** ${stolen:,}", discord.Color.orange())
     else:
         fine = min(robber["balance"], 250)
         new_robber_bal = max(0, robber["balance"] - fine)
@@ -784,12 +787,14 @@ async def run_openbox(guild: discord.Guild, member: discord.Member, edit_fn):
     await edit_fn(ui_embed("🎁 MYSTERY BOX OPENED!", f"Found **+${prize:,}** inside!\n💵 **New Wallet:** `{fmt_money(new_bal, member)}`", discord.Color.gold(), author=member))
     return None
 
-def run_reseteconomy(guild: discord.Guild, member: discord.Member = None):
+async def run_reseteconomy(guild: discord.Guild, admin_user: discord.abc.User, member: discord.Member = None):
     if member:
         update_user_data(guild.id, member.id, balance=500, bank=0)
+        await send_modlog(guild, "♻️ Economy Reset (User)", f"**Admin:** {admin_user.mention}\n**Target:** {member.mention} (`$500` wallet / `$0` bank)", discord.Color.red())
         return ui_embed("♻️ Economy Reset", f"Reset **{member.display_name}'s** wallet to `$500` and bank to `$0`.", discord.Color.red())
     c.execute("UPDATE users SET balance = 500, bank = 0 WHERE guild_id = ?", (guild.id,))
     conn.commit()
+    await send_modlog(guild, "♻️ Economy Reset (Server-Wide)", f"**Admin:** {admin_user.mention}\nReset all wallets to `$500` and banks to `$0`.", discord.Color.red())
     return ui_embed("♻️ Economy Reset", "All player wallets have been reset to `$500` and banks to `$0`.", discord.Color.red())
 
 # ==========================================
@@ -814,7 +819,7 @@ async def restrict_casino_channel(ctx: commands.Context):
     return True
 
 # ==========================================
-# 7. EVENTS
+# 7. EVENTS & LOGGING
 # ==========================================
 @bot.event
 async def on_ready():
@@ -825,8 +830,12 @@ async def on_ready():
         if rows:
             bot.add_view(RolePanelView(rows))
     try:
-        synced = await bot.tree.sync()
-        print(f"✅ Synced {len(synced)} slash commands.")
+        synced_global = await bot.tree.sync()
+        print(f"✅ Synced {len(synced_global)} global slash commands.")
+        for guild in bot.guilds:
+            bot.tree.copy_global_to(guild=guild)
+            synced_guild = await bot.tree.sync(guild=guild)
+            print(f"✅ Synced {len(synced_guild)} slash commands to guild '{guild.name}' ({guild.id}).")
     except Exception as e:
         print(f"Slash sync warning: {e}")
     print(f"✅ Logged in as {bot.user} (ID: {bot.user.id})")
@@ -865,7 +874,7 @@ async def on_member_join(member: discord.Member):
             embed.set_thumbnail(url=member.display_avatar.url)
             await ch.send(embed=embed)
     await update_member_counter(member.guild)
-    await send_modlog(member.guild, "📥 Member Joined", f"{member.mention} (`{member.id}`)", discord.Color.green())
+    await send_modlog(member.guild, "📥 Member Joined", f"{member.mention} (`{member.id}`)\nAccount created: <t:{int(member.created_at.timestamp())}:R>", discord.Color.green())
 
 @bot.event
 async def on_member_remove(member: discord.Member):
@@ -1032,9 +1041,11 @@ async def on_message(message: discord.Message):
     if not is_admin:
         if cfg["automod_invites"] and re.search(r"(discord\.gg/|discord\.com/invite/)", message.content, re.I):
             await message.delete()
+            await send_modlog(message.guild, "🛡️ Auto-Mod Invite Blocked", f"**User:** {message.author.mention}\n**Channel:** {message.channel.mention}", discord.Color.red())
             return await message.channel.send(f"🚫 {message.author.mention}, invite links are not allowed!", delete_after=5)
         if cfg["automod_links"] and re.search(r"https?://\S+", message.content, re.I):
             await message.delete()
+            await send_modlog(message.guild, "🛡️ Auto-Mod Link Blocked", f"**User:** {message.author.mention}\n**Channel:** {message.channel.mention}", discord.Color.red())
             return await message.channel.send(f"🚫 {message.author.mention}, external links are not allowed!", delete_after=5)
         if cfg["automod_mentions"] and len(message.mentions) >= 5:
             await message.delete()
@@ -1047,6 +1058,7 @@ async def on_message(message: discord.Message):
         c.execute("SELECT word FROM badwords WHERE guild_id = ?", (g_id,))
         if any(r[0] in message.content.lower() for r in c.fetchall()):
             await message.delete()
+            await send_modlog(message.guild, "🛡️ Auto-Mod Filter", f"**User:** {message.author.mention}\n**Channel:** {message.channel.mention}\n**Msg:** {message.content}", discord.Color.red())
             return await message.channel.send(f"🚫 {message.author.mention}, watch your language!", delete_after=5)
         if cfg["automod_spam"]:
             now = time.time()
@@ -1057,6 +1069,7 @@ async def on_message(message: discord.Message):
                 try:
                     await message.author.timeout(datetime.timedelta(minutes=2), reason="Auto-Mod: Spamming")
                     await message.channel.send(f"🔇 {message.author.mention} was muted for 2 minutes for spamming.")
+                    await send_modlog(message.guild, "🔇 Auto-Mod Spam Mute", f"**User:** {message.author.mention} (2m)", discord.Color.red())
                 except discord.Forbidden:
                     pass
 
@@ -1201,18 +1214,21 @@ async def unlockdown(ctx):
     conn.commit()
     update_config(ctx.guild.id, is_locked_down=0)
     await status_msg.edit(content=None, embed=ui_embed("🔓 SERVER LOCKDOWN LIFTED", f"Restored **{restored_count}** channels.", discord.Color.green()))
+    await send_modlog(ctx.guild, "🔓 Server Unlockdown", f"**Moderator:** {ctx.author}\n**Restored Channels:** {restored_count}", discord.Color.green())
 
 @bot.command()
 @commands.has_permissions(kick_members=True)
 async def kick(ctx, member: discord.Member, *, reason="No reason provided"):
     await member.kick(reason=reason)
     await ctx.send(f"👢 Kicked **{member}** | Reason: {reason}")
+    await send_modlog(ctx.guild, "👢 Member Kicked", f"**Member:** {member} (`{member.id}`)\n**Mod:** {ctx.author.mention}\n**Reason:** {reason}", discord.Color.orange())
 
 @bot.command()
 @commands.has_permissions(ban_members=True)
 async def ban(ctx, member: discord.Member, *, reason="No reason provided"):
     await member.ban(reason=reason)
     await ctx.send(f"🔨 Banned **{member}** | Reason: {reason}")
+    await send_modlog(ctx.guild, "🔨 Member Banned", f"**Member:** {member} (`{member.id}`)\n**Mod:** {ctx.author.mention}\n**Reason:** {reason}", discord.Color.red())
 
 @bot.command()
 @commands.has_permissions(ban_members=True)
@@ -1222,6 +1238,7 @@ async def tempban(ctx, member: discord.Member, duration: str, *, reason="No reas
         return await ctx.send("Invalid duration! Use `10m`, `2h`, `1d`.")
     await member.ban(reason=f"Tempban ({duration}): {reason}")
     await ctx.send(f"⏳ Temp-banned **{member}** for **{duration}**.")
+    await send_modlog(ctx.guild, "⏳ Member Temp-Banned", f"**Member:** {member} (`{member.id}`)\n**Duration:** {duration}\n**Mod:** {ctx.author.mention}\n**Reason:** {reason}", discord.Color.red())
     await asyncio.sleep(secs)
     try:
         await ctx.guild.unban(member)
@@ -1233,6 +1250,7 @@ async def tempban(ctx, member: discord.Member, duration: str, *, reason="No reas
 async def unban(ctx, user_id: int):
     await ctx.guild.unban(await bot.fetch_user(user_id))
     await ctx.send(f"✅ Unbanned `{user_id}`.")
+    await send_modlog(ctx.guild, "✅ Member Unbanned", f"**User ID:** `{user_id}`\n**Mod:** {ctx.author.mention}", discord.Color.green())
 
 @bot.command()
 @commands.has_permissions(moderate_members=True)
@@ -1242,12 +1260,14 @@ async def mute(ctx, member: discord.Member, duration: str = "10m", *, reason="No
         return await ctx.send("Invalid duration! Use `10m`, `1h`, `1d`.")
     await member.timeout(datetime.timedelta(seconds=secs), reason=reason)
     await ctx.send(f"🔇 Muted **{member}** for **{duration}**.")
+    await send_modlog(ctx.guild, "🔇 Member Muted", f"**Member:** {member.mention}\n**Duration:** {duration}\n**Mod:** {ctx.author.mention}\n**Reason:** {reason}", discord.Color.orange())
 
 @bot.command()
 @commands.has_permissions(moderate_members=True)
 async def unmute(ctx, member: discord.Member):
     await member.timeout(None)
     await ctx.send(f"🔊 Unmuted **{member}**.")
+    await send_modlog(ctx.guild, "🔊 Member Unmuted", f"**Member:** {member.mention}\n**Mod:** {ctx.author.mention}", discord.Color.green())
 
 @bot.command()
 @commands.has_permissions(manage_messages=True)
@@ -1255,6 +1275,7 @@ async def warn(ctx, member: discord.Member, *, reason="No reason provided"):
     c.execute("INSERT INTO warnings (guild_id, user_id, mod_id, reason, timestamp) VALUES (?, ?, ?, ?, ?)", (ctx.guild.id, member.id, ctx.author.id, reason, int(time.time())))
     conn.commit()
     await ctx.send(f"⚠️ Warned **{member}** | Reason: {reason}")
+    await send_modlog(ctx.guild, "⚠️ Member Warned", f"**Member:** {member.mention}\n**Mod:** {ctx.author.mention}\n**Reason:** {reason}", discord.Color.gold())
 
 @bot.command()
 async def warnings(ctx, member: discord.Member = None):
@@ -1295,6 +1316,7 @@ async def notes(ctx, member: discord.Member):
 async def purge(ctx, amount: int):
     deleted = await ctx.channel.purge(limit=amount + 1)
     await ctx.send(f"🧹 Deleted **{len(deleted)-1}** messages.", delete_after=4)
+    await send_modlog(ctx.guild, "🧹 Messages Purged", f"**Channel:** {ctx.channel.mention}\n**Deleted:** {len(deleted)-1}\n**Mod:** {ctx.author.mention}", discord.Color.blurple())
 
 @bot.command()
 @commands.has_permissions(manage_channels=True)
@@ -1426,6 +1448,8 @@ async def setup(ctx, setting: str, *, target: str):
         if setting == "membercount":
             await update_member_counter(ctx.guild)
         await ctx.send(f"✅ Updated **{setting}**.")
+        if setting == "modlog":
+            await send_modlog(ctx.guild, "📋 Logging Channel Configured", f"Mod & server logs will now be sent here (set by {ctx.author.mention}).", discord.Color.green())
 
 @bot.group(invoke_without_command=True)
 @commands.has_permissions(manage_guild=True)
@@ -1511,7 +1535,7 @@ async def tag_list(ctx):
 @bot.command()
 @commands.has_permissions(administrator=True)
 async def reseteconomy(ctx, member: discord.Member = None):
-    await ctx.send(embed=run_reseteconomy(ctx.guild, member))
+    await ctx.send(embed=await run_reseteconomy(ctx.guild, ctx.author, member))
 
 @bot.command()
 @commands.has_permissions(manage_messages=True)
@@ -1695,6 +1719,7 @@ async def give(ctx, member: discord.Member, amount: int):
         update_user_data(ctx.guild.id, ctx.author.id, balance=max(0, sender["balance"] - amount))
     update_user_data(ctx.guild.id, member.id, balance=receiver["balance"] + amount)
     await ctx.send(f"💸 Sent **${amount:,}** to **{member.display_name}**!")
+    await send_modlog(ctx.guild, "💸 Economy Transfer", f"**From:** {ctx.author.mention}\n**To:** {member.mention}\n**Amount:** ${amount:,}", discord.Color.green())
 
 @bot.command()
 async def slots(ctx, bet: str):
@@ -1956,7 +1981,7 @@ async def slash_openbox(interaction: discord.Interaction):
 async def slash_reseteconomy(interaction: discord.Interaction, member: discord.Member = None):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("🚫 Administrator permission required.", ephemeral=True)
-    await interaction.response.send_message(embed=run_reseteconomy(interaction.guild, member))
+    await interaction.response.send_message(embed=await run_reseteconomy(interaction.guild, interaction.user, member))
 
 # ==========================================
 # 12. START BOT
