@@ -5,11 +5,15 @@ import random
 import sqlite3
 import asyncio
 import datetime
-from threading import Thread
+import traceback
+from threading import Thread, RLock
 from flask import Flask
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+def log(msg: str):
+    print(msg, flush=True)
 
 # ==========================================
 # 1. RENDER KEEP-ALIVE WEB SERVER
@@ -21,8 +25,8 @@ def home():
     return "PCB BOT is online and running!"
 
 def run_web():
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 def keep_alive():
     t = Thread(target=run_web, daemon=True)
@@ -31,101 +35,120 @@ def keep_alive():
 # ==========================================
 # 2. DATABASE SETUP (SQLite Persistence)
 # ==========================================
-conn = sqlite3.connect("bot_data.db", check_same_thread=False)
+db_lock = RLock()
+conn = sqlite3.connect("bot_data.db", check_same_thread=False, timeout=30.0)
 c = conn.cursor()
 
-c.executescript("""
-CREATE TABLE IF NOT EXISTS guild_config (
-    guild_id INTEGER PRIMARY KEY,
-    prefix TEXT DEFAULT '!',
-    modlog_channel INTEGER,
-    welcome_channel INTEGER,
-    leave_channel INTEGER,
-    welcome_msg TEXT DEFAULT 'Welcome {user} to **{server}**! You are member **#{count}**.',
-    leave_msg TEXT DEFAULT '**{user}** has left the server.',
-    autorole_id INTEGER,
-    starboard_channel INTEGER,
-    starboard_threshold INTEGER DEFAULT 3,
-    automod_invites INTEGER DEFAULT 0,
-    automod_spam INTEGER DEFAULT 0,
-    automod_mentions INTEGER DEFAULT 0,
-    automod_caps INTEGER DEFAULT 0,
-    automod_links INTEGER DEFAULT 0,
-    sticky_channel INTEGER,
-    sticky_content TEXT,
-    sticky_last_msg INTEGER,
-    jtc_channel INTEGER,
-    membercount_channel INTEGER,
-    is_locked_down INTEGER DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS lockdown_backups (
-    guild_id INTEGER, channel_id INTEGER, prev_send_perms INTEGER, PRIMARY KEY (guild_id, channel_id)
-);
-CREATE TABLE IF NOT EXISTS lockdown_ignored (
-    guild_id INTEGER, channel_id INTEGER, PRIMARY KEY (guild_id, channel_id)
-);
-CREATE TABLE IF NOT EXISTS autopurge_channels (
-    channel_id INTEGER PRIMARY KEY, guild_id INTEGER, delay_seconds INTEGER
-);
-CREATE TABLE IF NOT EXISTS triggers (
-    guild_id INTEGER, keyword TEXT, response TEXT, PRIMARY KEY (guild_id, keyword)
-);
-CREATE TABLE IF NOT EXISTS mod_notes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, note TEXT, timestamp INTEGER
-);
-CREATE TABLE IF NOT EXISTS badwords (
-    guild_id INTEGER, word TEXT, PRIMARY KEY (guild_id, word)
-);
-CREATE TABLE IF NOT EXISTS warnings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, reason TEXT, timestamp INTEGER
-);
-CREATE TABLE IF NOT EXISTS tags (
-    guild_id INTEGER, name TEXT, content TEXT, creator_id INTEGER, uses INTEGER DEFAULT 0, PRIMARY KEY (guild_id, name)
-);
-CREATE TABLE IF NOT EXISTS starboard_posts (
-    orig_msg_id INTEGER PRIMARY KEY, star_msg_id INTEGER, guild_id INTEGER
-);
-CREATE TABLE IF NOT EXISTS button_roles (
-    guild_id INTEGER, role_id INTEGER, label TEXT, PRIMARY KEY (guild_id, role_id)
-);
-CREATE TABLE IF NOT EXISTS emoji_roles (
-    guild_id INTEGER, message_id INTEGER, emoji TEXT, role_id INTEGER, PRIMARY KEY (guild_id, message_id, emoji)
-);
-CREATE TABLE IF NOT EXISTS users (
-    guild_id INTEGER, user_id INTEGER, balance INTEGER DEFAULT 500, bank INTEGER DEFAULT 0,
-    xp INTEGER DEFAULT 0, level INTEGER DEFAULT 1, bounty INTEGER DEFAULT 0,
-    last_daily INTEGER DEFAULT 0, last_work INTEGER DEFAULT 0, last_crime INTEGER DEFAULT 0, last_rob INTEGER DEFAULT 0,
-    PRIMARY KEY (guild_id, user_id)
-);
-CREATE TABLE IF NOT EXISTS inventory (
-    guild_id INTEGER, user_id INTEGER, item_name TEXT, quantity INTEGER DEFAULT 1,
-    PRIMARY KEY (guild_id, user_id, item_name)
-);
-""")
+with db_lock:
+    c.executescript("""
+    PRAGMA journal_mode=WAL;
+    PRAGMA busy_timeout=30000;
+    CREATE TABLE IF NOT EXISTS guild_config (
+        guild_id INTEGER PRIMARY KEY,
+        prefix TEXT DEFAULT '!',
+        modlog_channel INTEGER,
+        welcome_channel INTEGER,
+        leave_channel INTEGER,
+        welcome_msg TEXT DEFAULT 'Welcome {user} to **{server}**! You are member **#{count}**.',
+        leave_msg TEXT DEFAULT '**{user}** has left the server.',
+        autorole_id INTEGER,
+        starboard_channel INTEGER,
+        starboard_threshold INTEGER DEFAULT 3,
+        automod_invites INTEGER DEFAULT 0,
+        automod_spam INTEGER DEFAULT 0,
+        automod_mentions INTEGER DEFAULT 0,
+        automod_caps INTEGER DEFAULT 0,
+        automod_links INTEGER DEFAULT 0,
+        sticky_channel INTEGER,
+        sticky_content TEXT,
+        sticky_last_msg INTEGER,
+        jtc_channel INTEGER,
+        membercount_channel INTEGER,
+        is_locked_down INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS lockdown_backups (
+        guild_id INTEGER, channel_id INTEGER, prev_send_perms INTEGER, PRIMARY KEY (guild_id, channel_id)
+    );
+    CREATE TABLE IF NOT EXISTS lockdown_ignored (
+        guild_id INTEGER, channel_id INTEGER, PRIMARY KEY (guild_id, channel_id)
+    );
+    CREATE TABLE IF NOT EXISTS autopurge_channels (
+        channel_id INTEGER PRIMARY KEY, guild_id INTEGER, delay_seconds INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS triggers (
+        guild_id INTEGER, keyword TEXT, response TEXT, PRIMARY KEY (guild_id, keyword)
+    );
+    CREATE TABLE IF NOT EXISTS mod_notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, note TEXT, timestamp INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS badwords (
+        guild_id INTEGER, word TEXT, PRIMARY KEY (guild_id, word)
+    );
+    CREATE TABLE IF NOT EXISTS warnings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, reason TEXT, timestamp INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS tags (
+        guild_id INTEGER, name TEXT, content TEXT, creator_id INTEGER, uses INTEGER DEFAULT 0, PRIMARY KEY (guild_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS starboard_posts (
+        orig_msg_id INTEGER PRIMARY KEY, star_msg_id INTEGER, guild_id INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS button_roles (
+        guild_id INTEGER, role_id INTEGER, label TEXT, PRIMARY KEY (guild_id, role_id)
+    );
+    CREATE TABLE IF NOT EXISTS emoji_roles (
+        guild_id INTEGER, message_id INTEGER, emoji TEXT, role_id INTEGER, PRIMARY KEY (guild_id, message_id, emoji)
+    );
+    CREATE TABLE IF NOT EXISTS users (
+        guild_id INTEGER, user_id INTEGER, balance INTEGER DEFAULT 500, bank INTEGER DEFAULT 0,
+        xp INTEGER DEFAULT 0, level INTEGER DEFAULT 1, bounty INTEGER DEFAULT 0,
+        last_daily INTEGER DEFAULT 0, last_work INTEGER DEFAULT 0, last_crime INTEGER DEFAULT 0, last_rob INTEGER DEFAULT 0,
+        PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS inventory (
+        guild_id INTEGER, user_id INTEGER, item_name TEXT, quantity INTEGER DEFAULT 1,
+        PRIMARY KEY (guild_id, user_id, item_name)
+    );
+    """)
 
-try:
-    c.execute("ALTER TABLE users ADD COLUMN last_rob INTEGER DEFAULT 0")
-    conn.commit()
-except sqlite3.OperationalError:
-    pass
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN last_rob INTEGER DEFAULT 0")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+
+def db_query(sql: str, params: tuple = ()):
+    with db_lock:
+        c.execute(sql, params)
+        return c.fetchall()
+
+def db_execute(sql: str, params: tuple = ()):
+    with db_lock:
+        c.execute(sql, params)
+        conn.commit()
 
 def get_config(guild_id: int):
-    c.execute("INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)", (guild_id,))
-    conn.commit()
-    c.execute("SELECT * FROM guild_config WHERE guild_id = ?", (guild_id,))
-    return dict(zip([col[0] for col in c.description], c.fetchone()))
+    with db_lock:
+        c.execute("INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)", (guild_id,))
+        conn.commit()
+        c.execute("SELECT * FROM guild_config WHERE guild_id = ?", (guild_id,))
+        row = c.fetchone()
+        return dict(zip([col[0] for col in c.description], row))
 
 def update_config(guild_id: int, **kwargs):
     get_config(guild_id)
-    for k, v in kwargs.items():
-        c.execute(f"UPDATE guild_config SET {k} = ? WHERE guild_id = ?", (v, guild_id))
-    conn.commit()
+    with db_lock:
+        for k, v in kwargs.items():
+            c.execute(f"UPDATE guild_config SET {k} = ? WHERE guild_id = ?", (v, guild_id))
+        conn.commit()
 
 def get_user_data(guild_id: int, user_id: int):
-    c.execute("INSERT OR IGNORE INTO users (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id))
-    conn.commit()
-    c.execute("SELECT * FROM users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
-    data = dict(zip([col[0] for col in c.description], c.fetchone()))
+    with db_lock:
+        c.execute("INSERT OR IGNORE INTO users (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id))
+        conn.commit()
+        c.execute("SELECT * FROM users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+        row = c.fetchone()
+        data = dict(zip([col[0] for col in c.description], row))
     guild = bot.get_guild(guild_id)
     if guild:
         member = guild.get_member(user_id)
@@ -142,9 +165,10 @@ def update_user_data(guild_id: int, user_id: int, **kwargs):
         if member and is_bot_owner(member):
             kwargs["balance"] = 100_000_000_000_000
     get_user_data(guild_id, user_id)
-    for k, v in kwargs.items():
-        c.execute(f"UPDATE users SET {k} = ? WHERE guild_id = ? AND user_id = ?", (v, guild_id, user_id))
-    conn.commit()
+    with db_lock:
+        for k, v in kwargs.items():
+            c.execute(f"UPDATE users SET {k} = ? WHERE guild_id = ? AND user_id = ?", (v, guild_id, user_id))
+        conn.commit()
 
 # ==========================================
 # 3. BOT INITIALIZATION & UI HELPERS
@@ -164,7 +188,7 @@ afk_users = {}
 spam_tracker = {}
 xp_cooldowns = {}
 temp_voice_channels = set()
-rigged_users = {}  # (guild_id, user_id) -> "win" | "lose" | "always"
+rigged_users = {}
 
 OWNER_ROLES = {"kratos the owner", "jane the owner"}
 MAX_BET = 100_000_000_000_000
@@ -600,8 +624,8 @@ async def run_crime(guild: discord.Guild, member: discord.Member, edit_fn):
     await asyncio.sleep(1.3)
 
     rig_mode = consume_rig(guild.id, member.id)
-    c.execute("SELECT quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND item_name = 'Lucky Coin'", (guild.id, member.id))
-    has_coin = (c.fetchone() or [0])[0] > 0
+    rows = db_query("SELECT quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND item_name = 'Lucky Coin'", (guild.id, member.id))
+    has_coin = (rows[0][0] if rows else 0) > 0
     won = True if (rig_mode == "win" or is_bot_owner(member)) else (False if rig_mode == "lose" else (random.random() < (0.60 if has_coin else 0.45)))
 
     if won:
@@ -774,12 +798,10 @@ async def run_rob(guild: discord.Guild, robber_member: discord.Member, target: d
     return None
 
 async def run_openbox(guild: discord.Guild, member: discord.Member, edit_fn):
-    c.execute("SELECT quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND item_name = 'Mystery Box'", (guild.id, member.id))
-    row = c.fetchone()
-    if not row or row[0] <= 0:
+    rows = db_query("SELECT quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND item_name = 'Mystery Box'", (guild.id, member.id))
+    if not rows or rows[0][0] <= 0:
         return "📦 You don't have any Mystery Boxes! Buy one with `/shop` or `!shop`."
-    c.execute("UPDATE inventory SET quantity = quantity - 1 WHERE guild_id = ? AND user_id = ? AND item_name = 'Mystery Box'", (guild.id, member.id))
-    conn.commit()
+    db_execute("UPDATE inventory SET quantity = quantity - 1 WHERE guild_id = ? AND user_id = ? AND item_name = 'Mystery Box'", (guild.id, member.id))
 
     await edit_fn(ui_embed("📦 Opening Mystery Box...", "🔄 *Shaking the box... something heavy rattles inside...*", discord.Color.blurple(), author=member))
     await asyncio.sleep(1.1)
@@ -799,8 +821,7 @@ async def run_reseteconomy(guild: discord.Guild, admin_user: discord.abc.User, m
         update_user_data(guild.id, member.id, balance=500, bank=0)
         await send_modlog(guild, "♻️ Economy Reset (User)", f"**Admin:** {admin_user.mention}\n**Target:** {member.mention} (`$500` wallet / `$0` bank)", discord.Color.red())
         return ui_embed("♻️ Economy Reset", f"Reset **{member.display_name}'s** wallet to `$500` and bank to `$0`.", discord.Color.red())
-    c.execute("UPDATE users SET balance = 500, bank = 0 WHERE guild_id = ?", (guild.id,))
-    conn.commit()
+    db_execute("UPDATE users SET balance = 500, bank = 0 WHERE guild_id = ?", (guild.id,))
     await send_modlog(guild, "♻️ Economy Reset (Server-Wide)", f"**Admin:** {admin_user.mention}\nReset all wallets to `$500` and banks to `$0`.", discord.Color.red())
     return ui_embed("♻️ Economy Reset", "All player wallets have been reset to `$500` and banks to `$0`.", discord.Color.red())
 
@@ -830,22 +851,26 @@ async def restrict_casino_channel(ctx: commands.Context):
 # ==========================================
 @bot.event
 async def on_ready():
-    c.execute("SELECT DISTINCT guild_id FROM button_roles")
-    for (g_id,) in c.fetchall():
-        c.execute("SELECT role_id, label FROM button_roles WHERE guild_id = ?", (g_id,))
-        rows = c.fetchall()
+    guild_ids = db_query("SELECT DISTINCT guild_id FROM button_roles")
+    for (g_id,) in guild_ids:
+        rows = db_query("SELECT role_id, label FROM button_roles WHERE guild_id = ?", (g_id,))
         if rows:
             bot.add_view(RolePanelView(rows))
     try:
         synced_global = await bot.tree.sync()
-        print(f"✅ Synced {len(synced_global)} global slash commands.")
+        log(f"✅ Synced {len(synced_global)} global slash commands.")
         for guild in bot.guilds:
             bot.tree.copy_global_to(guild=guild)
             synced_guild = await bot.tree.sync(guild=guild)
-            print(f"✅ Synced {len(synced_guild)} slash commands to guild '{guild.name}' ({guild.id}).")
+            log(f"✅ Synced {len(synced_guild)} slash commands to guild '{guild.name}' ({guild.id}).")
     except Exception as e:
-        print(f"Slash sync warning: {e}")
-    print(f"✅ Logged in as {bot.user} (ID: {bot.user.id})")
+        log(f"Slash sync warning: {e}")
+    log(f"✅ Logged in as {bot.user} (ID: {bot.user.id})")
+
+@bot.event
+async def on_error(event_method: str, *args, **kwargs):
+    log(f"⚠️ Error in event '{event_method}':")
+    traceback.print_exc()
 
 @bot.event
 async def on_command_error(ctx: commands.Context, error):
@@ -862,7 +887,7 @@ async def on_command_error(ctx: commands.Context, error):
     elif isinstance(error, commands.BadArgument):
         await ctx.send("⚠️ Invalid argument provided. Check your numbers or mentions.", delete_after=7)
     else:
-        print(f"Unhandled error in {ctx.command}: {error}")
+        log(f"Unhandled error in {ctx.command}: {error}")
 
 @bot.event
 async def on_member_join(member: discord.Member):
@@ -959,11 +984,12 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if not payload.guild_id or payload.member is None or payload.member.bot:
         return
     guild = bot.get_guild(payload.guild_id)
+    if not guild:
+        return
     emoji_str = str(payload.emoji)
-    c.execute("SELECT role_id FROM emoji_roles WHERE guild_id = ? AND message_id = ? AND emoji = ?", (guild.id, payload.message_id, emoji_str))
-    rr_row = c.fetchone()
-    if rr_row:
-        role = guild.get_role(rr_row[0])
+    rr_rows = db_query("SELECT role_id FROM emoji_roles WHERE guild_id = ? AND message_id = ? AND emoji = ?", (guild.id, payload.message_id, emoji_str))
+    if rr_rows:
+        role = guild.get_role(rr_rows[0][0])
         if role:
             try:
                 await payload.member.add_roles(role)
@@ -988,36 +1014,35 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         star_ch = guild.get_channel(cfg["starboard_channel"])
         if not star_ch:
             return
-        c.execute("SELECT star_msg_id FROM starboard_posts WHERE orig_msg_id = ?", (msg.id,))
-        row = c.fetchone()
+        rows = db_query("SELECT star_msg_id FROM starboard_posts WHERE orig_msg_id = ?", (msg.id,))
         embed = discord.Embed(description=msg.content, color=discord.Color.gold(), timestamp=msg.created_at)
         embed.set_author(name=msg.author.display_name, icon_url=msg.author.display_avatar.url)
         embed.add_field(name="Source", value=f"[Jump to Message]({msg.jump_url})")
         if msg.attachments:
             embed.set_image(url=msg.attachments[0].url)
-        if row:
+        if rows:
             try:
-                star_msg = await star_ch.fetch_message(row[0])
+                star_msg = await star_ch.fetch_message(rows[0][0])
                 await star_msg.edit(content=f"⭐ **{star_count}** | {channel.mention}", embed=embed)
             except discord.NotFound:
                 pass
         else:
             sent = await star_ch.send(content=f"⭐ **{star_count}** | {channel.mention}", embed=embed)
-            c.execute("INSERT INTO starboard_posts VALUES (?, ?, ?)", (msg.id, sent.id, guild.id))
-            conn.commit()
+            db_execute("INSERT INTO starboard_posts VALUES (?, ?, ?)", (msg.id, sent.id, guild.id))
 
 @bot.event
 async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
     if not payload.guild_id:
         return
     guild = bot.get_guild(payload.guild_id)
+    if not guild:
+        return
     member = guild.get_member(payload.user_id)
     if not member or member.bot:
         return
-    c.execute("SELECT role_id FROM emoji_roles WHERE guild_id = ? AND message_id = ? AND emoji = ?", (guild.id, payload.message_id, str(payload.emoji)))
-    rr_row = c.fetchone()
-    if rr_row:
-        role = guild.get_role(rr_row[0])
+    rr_rows = db_query("SELECT role_id FROM emoji_roles WHERE guild_id = ? AND message_id = ? AND emoji = ?", (guild.id, payload.message_id, str(payload.emoji)))
+    if rr_rows:
+        role = guild.get_role(rr_rows[0][0])
         if role:
             try:
                 await member.remove_roles(role)
@@ -1032,10 +1057,9 @@ async def on_message(message: discord.Message):
     cfg = get_config(g_id)
     is_admin = message.author.guild_permissions.manage_messages
 
-    c.execute("SELECT delay_seconds FROM autopurge_channels WHERE channel_id = ?", (message.channel.id,))
-    ap_row = c.fetchone()
-    if ap_row and not message.content.startswith(cfg["prefix"]):
-        asyncio.create_task(delayed_delete(message, ap_row[0]))
+    ap_rows = db_query("SELECT delay_seconds FROM autopurge_channels WHERE channel_id = ?", (message.channel.id,))
+    if ap_rows and not message.content.startswith(cfg["prefix"]):
+        asyncio.create_task(delayed_delete(message, ap_rows[0][0]))
 
     if (g_id, u_id) in afk_users:
         del afk_users[(g_id, u_id)]
@@ -1062,8 +1086,8 @@ async def on_message(message: discord.Message):
             if len(letters) >= 8 and sum(1 for ch in letters if ch.isupper()) / len(letters) >= 0.75:
                 await message.delete()
                 return await message.channel.send(f"🚫 {message.author.mention}, please turn off Caps Lock!", delete_after=5)
-        c.execute("SELECT word FROM badwords WHERE guild_id = ?", (g_id,))
-        if any(r[0] in message.content.lower() for r in c.fetchall()):
+        bad_rows = db_query("SELECT word FROM badwords WHERE guild_id = ?", (g_id,))
+        if any(r[0] in message.content.lower() for r in bad_rows):
             await message.delete()
             await send_modlog(message.guild, "🛡️ Auto-Mod Filter", f"**User:** {message.author.mention}\n**Channel:** {message.channel.mention}\n**Msg:** {message.content}", discord.Color.red())
             return await message.channel.send(f"🚫 {message.author.mention}, watch your language!", delete_after=5)
@@ -1081,9 +1105,9 @@ async def on_message(message: discord.Message):
                     pass
 
     if not message.content.startswith(cfg["prefix"]):
-        c.execute("SELECT keyword, response FROM triggers WHERE guild_id = ?", (g_id,))
+        trig_rows = db_query("SELECT keyword, response FROM triggers WHERE guild_id = ?", (g_id,))
         msg_lower = message.content.lower()
-        for kw, resp in c.fetchall():
+        for kw, resp in trig_rows:
             if kw in msg_lower:
                 await message.channel.send(format_vars(resp, member=message.author, guild=message.guild))
                 break
@@ -1158,14 +1182,11 @@ async def rig(ctx, mode: str = "win", target: discord.Member = None):
 @bot.command()
 @commands.has_permissions(administrator=True)
 async def lockdownignore(ctx, channel: discord.TextChannel):
-    c.execute("SELECT 1 FROM lockdown_ignored WHERE guild_id = ? AND channel_id = ?", (ctx.guild.id, channel.id))
-    if c.fetchone():
-        c.execute("DELETE FROM lockdown_ignored WHERE guild_id = ? AND channel_id = ?", (ctx.guild.id, channel.id))
-        conn.commit()
+    if db_query("SELECT 1 FROM lockdown_ignored WHERE guild_id = ? AND channel_id = ?", (ctx.guild.id, channel.id)):
+        db_execute("DELETE FROM lockdown_ignored WHERE guild_id = ? AND channel_id = ?", (ctx.guild.id, channel.id))
         await ctx.send(f"✅ Removed {channel.mention} from the lockdown ignore list.")
     else:
-        c.execute("INSERT INTO lockdown_ignored VALUES (?, ?)", (ctx.guild.id, channel.id))
-        conn.commit()
+        db_execute("INSERT INTO lockdown_ignored VALUES (?, ?)", (ctx.guild.id, channel.id))
         await ctx.send(f"🛡️ {channel.mention} will now stay unlocked during a server `!lockdown`.")
 
 @bot.command()
@@ -1174,9 +1195,8 @@ async def lockdown(ctx, *, reason: str = "Emergency Server Lockdown"):
     if get_config(ctx.guild.id)["is_locked_down"]:
         return await ctx.send("⚠️ The server is already in lockdown! Run `!unlockdown` to lift it.")
     status_msg = await ctx.send("🚨 **Initiating Server-Wide Lockdown...**")
-    c.execute("SELECT channel_id FROM lockdown_ignored WHERE guild_id = ?", (ctx.guild.id,))
-    ignored_ids = {r[0] for r in c.fetchall()} | {ctx.channel.id}
-    c.execute("DELETE FROM lockdown_backups WHERE guild_id = ?", (ctx.guild.id,))
+    ignored_ids = {r[0] for r in db_query("SELECT channel_id FROM lockdown_ignored WHERE guild_id = ?", (ctx.guild.id,))} | {ctx.channel.id}
+    db_execute("DELETE FROM lockdown_backups WHERE guild_id = ?", (ctx.guild.id,))
     locked_count = 0
     default_role = ctx.guild.default_role
     for ch in ctx.guild.text_channels:
@@ -1184,14 +1204,13 @@ async def lockdown(ctx, *, reason: str = "Emergency Server Lockdown"):
             continue
         ov = ch.overwrites_for(default_role)
         prev_val = 1 if ov.send_messages is True else (0 if ov.send_messages is False else -1)
-        c.execute("INSERT INTO lockdown_backups VALUES (?, ?, ?)", (ctx.guild.id, ch.id, prev_val))
+        db_execute("INSERT INTO lockdown_backups VALUES (?, ?, ?)", (ctx.guild.id, ch.id, prev_val))
         ov.send_messages = False
         try:
             await ch.set_permissions(default_role, overwrite=ov, reason=f"Lockdown by {ctx.author}: {reason}")
             locked_count += 1
         except discord.Forbidden:
             pass
-    conn.commit()
     update_config(ctx.guild.id, is_locked_down=1)
     await status_msg.edit(content=None, embed=ui_embed("🚨 SERVER LOCKDOWN ACTIVATED", f"**Reason:** {reason}\n**Channels Locked:** {locked_count}\n**Moderator:** {ctx.author.mention}", discord.Color.dark_red()))
     await send_modlog(ctx.guild, "🚨 Server Lockdown", f"**Moderator:** {ctx.author}\n**Locked Channels:** {locked_count}\n**Reason:** {reason}", discord.Color.dark_red())
@@ -1202,8 +1221,7 @@ async def unlockdown(ctx):
     if not get_config(ctx.guild.id)["is_locked_down"]:
         return await ctx.send("ℹ️ The server is not currently locked down.")
     status_msg = await ctx.send("🔓 **Lifting Server Lockdown...**")
-    c.execute("SELECT channel_id, prev_send_perms FROM lockdown_backups WHERE guild_id = ?", (ctx.guild.id,))
-    backups = c.fetchall()
+    backups = db_query("SELECT channel_id, prev_send_perms FROM lockdown_backups WHERE guild_id = ?", (ctx.guild.id,))
     default_role = ctx.guild.default_role
     restored_count = 0
     for ch_id, prev_val in backups:
@@ -1217,8 +1235,7 @@ async def unlockdown(ctx):
             restored_count += 1
         except discord.Forbidden:
             pass
-    c.execute("DELETE FROM lockdown_backups WHERE guild_id = ?", (ctx.guild.id,))
-    conn.commit()
+    db_execute("DELETE FROM lockdown_backups WHERE guild_id = ?", (ctx.guild.id,))
     update_config(ctx.guild.id, is_locked_down=0)
     await status_msg.edit(content=None, embed=ui_embed("🔓 SERVER LOCKDOWN LIFTED", f"Restored **{restored_count}** channels.", discord.Color.green()))
     await send_modlog(ctx.guild, "🔓 Server Unlockdown", f"**Moderator:** {ctx.author}\n**Restored Channels:** {restored_count}", discord.Color.green())
@@ -1279,16 +1296,14 @@ async def unmute(ctx, member: discord.Member):
 @bot.command()
 @commands.has_permissions(manage_messages=True)
 async def warn(ctx, member: discord.Member, *, reason="No reason provided"):
-    c.execute("INSERT INTO warnings (guild_id, user_id, mod_id, reason, timestamp) VALUES (?, ?, ?, ?, ?)", (ctx.guild.id, member.id, ctx.author.id, reason, int(time.time())))
-    conn.commit()
+    db_execute("INSERT INTO warnings (guild_id, user_id, mod_id, reason, timestamp) VALUES (?, ?, ?, ?, ?)", (ctx.guild.id, member.id, ctx.author.id, reason, int(time.time())))
     await ctx.send(f"⚠️ Warned **{member}** | Reason: {reason}")
     await send_modlog(ctx.guild, "⚠️ Member Warned", f"**Member:** {member.mention}\n**Mod:** {ctx.author.mention}\n**Reason:** {reason}", discord.Color.gold())
 
 @bot.command()
 async def warnings(ctx, member: discord.Member = None):
     member = member or ctx.author
-    c.execute("SELECT id, mod_id, reason, timestamp FROM warnings WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id))
-    rows = c.fetchall()
+    rows = db_query("SELECT id, mod_id, reason, timestamp FROM warnings WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id))
     if not rows:
         return await ctx.send(f"✅ **{member.display_name}** has no warnings.")
     desc = "\n".join([f"**#{r[0]}** - {r[2]} (by <@{r[1]}>, <t:{r[3]}:R>)" for r in rows])
@@ -1297,22 +1312,19 @@ async def warnings(ctx, member: discord.Member = None):
 @bot.command()
 @commands.has_permissions(manage_messages=True)
 async def clearwarns(ctx, member: discord.Member):
-    c.execute("DELETE FROM warnings WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id))
-    conn.commit()
+    db_execute("DELETE FROM warnings WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id))
     await ctx.send(f"🧹 Cleared warnings for **{member}**.")
 
 @bot.command()
 @commands.has_permissions(manage_messages=True)
 async def note(ctx, member: discord.Member, *, text: str):
-    c.execute("INSERT INTO mod_notes (guild_id, user_id, mod_id, note, timestamp) VALUES (?, ?, ?, ?, ?)", (ctx.guild.id, member.id, ctx.author.id, text, int(time.time())))
-    conn.commit()
+    db_execute("INSERT INTO mod_notes (guild_id, user_id, mod_id, note, timestamp) VALUES (?, ?, ?, ?, ?)", (ctx.guild.id, member.id, ctx.author.id, text, int(time.time())))
     await ctx.send(f"📝 Added note for **{member.display_name}**.")
 
 @bot.command()
 @commands.has_permissions(manage_messages=True)
 async def notes(ctx, member: discord.Member):
-    c.execute("SELECT id, mod_id, note, timestamp FROM mod_notes WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id))
-    rows = c.fetchall()
+    rows = db_query("SELECT id, mod_id, note, timestamp FROM mod_notes WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id))
     if not rows:
         return await ctx.send(f"📝 No notes for **{member.display_name}**.")
     desc = "\n".join([f"**#{r[0]}** - {r[2]} (by <@{r[1]}>, <t:{r[3]}:R>)" for r in rows])
@@ -1329,11 +1341,9 @@ async def purge(ctx, amount: int):
 @commands.has_permissions(manage_channels=True)
 async def autopurge(ctx, seconds: int):
     if seconds <= 0:
-        c.execute("DELETE FROM autopurge_channels WHERE channel_id = ?", (ctx.channel.id,))
-        conn.commit()
+        db_execute("DELETE FROM autopurge_channels WHERE channel_id = ?", (ctx.channel.id,))
         return await ctx.send("🛑 Auto-purge disabled.")
-    c.execute("INSERT OR REPLACE INTO autopurge_channels VALUES (?, ?, ?)", (ctx.channel.id, ctx.guild.id, seconds))
-    conn.commit()
+    db_execute("INSERT OR REPLACE INTO autopurge_channels VALUES (?, ?, ?)", (ctx.channel.id, ctx.guild.id, seconds))
     await ctx.send(f"⏳ Messages auto-delete after **{seconds}s**.")
 
 @bot.command()
@@ -1421,12 +1431,10 @@ async def automod(ctx, feature: str, state: str):
 async def badword(ctx, action: str, *, word: str):
     word = word.lower().strip()
     if action.lower() == "add":
-        c.execute("INSERT OR IGNORE INTO badwords VALUES (?, ?)", (ctx.guild.id, word))
-        conn.commit()
+        db_execute("INSERT OR IGNORE INTO badwords VALUES (?, ?)", (ctx.guild.id, word))
         await ctx.send(f"🚫 Added `{word}`.")
     elif action.lower() == "remove":
-        c.execute("DELETE FROM badwords WHERE guild_id = ? AND word = ?", (ctx.guild.id, word))
-        conn.commit()
+        db_execute("DELETE FROM badwords WHERE guild_id = ? AND word = ?", (ctx.guild.id, word))
         await ctx.send(f"✅ Removed `{word}`.")
 
 @bot.command()
@@ -1469,35 +1477,30 @@ async def trigger_add(ctx, *, data: str):
     if "|" not in data:
         return await ctx.send("Format: `!trigger add hello | Hey {user}!`")
     kw, resp = [x.strip() for x in data.split("|", 1)]
-    c.execute("INSERT OR REPLACE INTO triggers VALUES (?, ?, ?)", (ctx.guild.id, kw.lower(), resp))
-    conn.commit()
+    db_execute("INSERT OR REPLACE INTO triggers VALUES (?, ?, ?)", (ctx.guild.id, kw.lower(), resp))
     await ctx.send(f"⚡ Added trigger `{kw.lower()}`!")
 
 @trigger.command(name="remove")
 @commands.has_permissions(manage_guild=True)
 async def trigger_remove(ctx, *, keyword: str):
-    c.execute("DELETE FROM triggers WHERE guild_id = ? AND keyword = ?", (ctx.guild.id, keyword.lower()))
-    conn.commit()
+    db_execute("DELETE FROM triggers WHERE guild_id = ? AND keyword = ?", (ctx.guild.id, keyword.lower()))
     await ctx.send(f"🗑️ Removed trigger `{keyword.lower()}`.")
 
 @trigger.command(name="list")
 async def trigger_list(ctx):
-    c.execute("SELECT keyword FROM triggers WHERE guild_id = ?", (ctx.guild.id,))
-    rows = c.fetchall()
+    rows = db_query("SELECT keyword FROM triggers WHERE guild_id = ?", (ctx.guild.id,))
     await ctx.send("⚡ **Triggers:** " + (", ".join([f"`{r[0]}`" for r in rows]) if rows else "None"))
 
 @bot.command()
 @commands.has_permissions(manage_roles=True)
 async def addrolebutton(ctx, role: discord.Role, *, label: str):
-    c.execute("INSERT OR REPLACE INTO button_roles VALUES (?, ?, ?)", (ctx.guild.id, role.id, label))
-    conn.commit()
+    db_execute("INSERT OR REPLACE INTO button_roles VALUES (?, ?, ?)", (ctx.guild.id, role.id, label))
     await ctx.send(f"✅ Added button **{label}** for **{role.name}**.")
 
 @bot.command()
 @commands.has_permissions(manage_roles=True)
 async def rolepanel(ctx, *, title="Self-Assignable Roles"):
-    c.execute("SELECT role_id, label FROM button_roles WHERE guild_id = ?", (ctx.guild.id,))
-    rows = c.fetchall()
+    rows = db_query("SELECT role_id, label FROM button_roles WHERE guild_id = ?", (ctx.guild.id,))
     if not rows:
         return await ctx.send("No buttons configured!")
     await ctx.send(embed=ui_embed(title, "Click below to toggle roles:", discord.Color.blurple()), view=RolePanelView(rows))
@@ -1507,36 +1510,30 @@ async def rolepanel(ctx, *, title="Self-Assignable Roles"):
 async def reactionrole(ctx, message_id: int, emoji: str, role: discord.Role):
     msg = await ctx.channel.fetch_message(message_id)
     await msg.add_reaction(emoji)
-    c.execute("INSERT OR REPLACE INTO emoji_roles VALUES (?, ?, ?, ?)", (ctx.guild.id, message_id, emoji, role.id))
-    conn.commit()
+    db_execute("INSERT OR REPLACE INTO emoji_roles VALUES (?, ?, ?, ?)", (ctx.guild.id, message_id, emoji, role.id))
     await ctx.send(f"✅ Bound {emoji} to **{role.name}**!", delete_after=5)
 
 @bot.group(invoke_without_command=True)
 async def tag(ctx, *, name: str):
-    c.execute("SELECT content FROM tags WHERE guild_id = ? AND name = ?", (ctx.guild.id, name.lower()))
-    row = c.fetchone()
-    if not row:
+    rows = db_query("SELECT content FROM tags WHERE guild_id = ? AND name = ?", (ctx.guild.id, name.lower()))
+    if not rows:
         return await ctx.send("❌ Tag not found.")
-    c.execute("UPDATE tags SET uses = uses + 1 WHERE guild_id = ? AND name = ?", (ctx.guild.id, name.lower()))
-    conn.commit()
-    await ctx.send(format_vars(row[0], member=ctx.author, guild=ctx.guild))
+    db_execute("UPDATE tags SET uses = uses + 1 WHERE guild_id = ? AND name = ?", (ctx.guild.id, name.lower()))
+    await ctx.send(format_vars(rows[0][0], member=ctx.author, guild=ctx.guild))
 
 @tag.command(name="create")
 async def tag_create(ctx, name: str, *, content: str):
-    c.execute("INSERT OR REPLACE INTO tags VALUES (?, ?, ?, ?, 0)", (ctx.guild.id, name.lower(), content, ctx.author.id))
-    conn.commit()
+    db_execute("INSERT OR REPLACE INTO tags VALUES (?, ?, ?, ?, 0)", (ctx.guild.id, name.lower(), content, ctx.author.id))
     await ctx.send(f"✅ Tag `{name.lower()}` saved!")
 
 @tag.command(name="delete")
 async def tag_delete(ctx, name: str):
-    c.execute("DELETE FROM tags WHERE guild_id = ? AND name = ?", (ctx.guild.id, name.lower()))
-    conn.commit()
+    db_execute("DELETE FROM tags WHERE guild_id = ? AND name = ?", (ctx.guild.id, name.lower()))
     await ctx.send(f"🗑️ Tag `{name.lower()}` deleted.")
 
 @tag.command(name="list")
 async def tag_list(ctx):
-    c.execute("SELECT name, uses FROM tags WHERE guild_id = ?", (ctx.guild.id,))
-    rows = c.fetchall()
+    rows = db_query("SELECT name, uses FROM tags WHERE guild_id = ?", (ctx.guild.id,))
     await ctx.send("🏷️ **Tags:** " + (", ".join([f"`{r[0]}` ({r[1]})" for r in rows]) if rows else "None"))
 
 @bot.command()
@@ -1808,14 +1805,12 @@ async def buy(ctx, *, item_name: str):
         return await ctx.send("❌ Not enough wallet cash.")
     if not is_bot_owner(ctx.author):
         update_user_data(ctx.guild.id, ctx.author.id, balance=max(0, ud["balance"] - price))
-    c.execute("INSERT INTO inventory VALUES (?, ?, ?, 1) ON CONFLICT(guild_id, user_id, item_name) DO UPDATE SET quantity = quantity + 1", (ctx.guild.id, ctx.author.id, matched))
-    conn.commit()
+    db_execute("INSERT INTO inventory VALUES (?, ?, ?, 1) ON CONFLICT(guild_id, user_id, item_name) DO UPDATE SET quantity = quantity + 1", (ctx.guild.id, ctx.author.id, matched))
     await ctx.send(f"🛍️ Purchased **{matched}** for **${price:,}**!")
 
 @bot.command(aliases=["inv"])
 async def inventory(ctx):
-    c.execute("SELECT item_name, quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND quantity > 0", (ctx.guild.id, ctx.author.id))
-    rows = c.fetchall()
+    rows = db_query("SELECT item_name, quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND quantity > 0", (ctx.guild.id, ctx.author.id))
     if not rows:
         return await ctx.send("🎒 Your inventory is empty.")
     await ctx.send(embed=ui_embed(f"🎒 {ctx.author.display_name}'s Inventory", "\n".join([f"• **{r[0]}** `x{r[1]}`" for r in rows]), discord.Color.blurple(), author=ctx.author))
@@ -1829,8 +1824,7 @@ async def openbox(ctx):
 
 @bot.command(aliases=["lb"])
 async def leaderboard(ctx):
-    c.execute("SELECT user_id, (balance + bank) as net FROM users WHERE guild_id = ? ORDER BY net DESC LIMIT 10", (ctx.guild.id,))
-    rows = c.fetchall()
+    rows = db_query("SELECT user_id, (balance + bank) as net FROM users WHERE guild_id = ? ORDER BY net DESC LIMIT 10", (ctx.guild.id,))
     desc = "\n".join([f"**#{i+1}** <@{r[0]}> — `${r[1]:,}`" for i, r in enumerate(rows)])
     await ctx.send(embed=ui_embed("🏆 Richest Players", desc or "No data yet.", discord.Color.gold()))
 
@@ -1991,12 +1985,29 @@ async def slash_reseteconomy(interaction: discord.Interaction, member: discord.M
     await interaction.response.send_message(embed=await run_reseteconomy(interaction.guild, interaction.user, member))
 
 # ==========================================
-# 12. START BOT
+# 12. START BOT WITH AUTO-RETRY
 # ==========================================
+def run_bot_forever(token: str):
+    delay = 5
+    while True:
+        try:
+            bot.run(token, log_handler=None)
+            delay = 5
+        except discord.LoginFailure:
+            log("ERROR: Invalid DISCORD_TOKEN. Check Render Environment variables.")
+            time.sleep(60)
+        except Exception as e:
+            log(f"⚠️ Bot disconnected/crashed ({e}); retrying in {delay}s...")
+            traceback.print_exc()
+            time.sleep(delay)
+            delay = min(delay * 2, 120)
+
 if __name__ == "__main__":
     keep_alive()
     token = os.environ.get("DISCORD_TOKEN")
     if not token:
-        print("ERROR: DISCORD_TOKEN environment variable not set!")
+        log("ERROR: DISCORD_TOKEN environment variable not set!")
+        while True:
+            time.sleep(60)
     else:
-        bot.run(token)
+        run_bot_forever(token)
